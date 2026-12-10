@@ -25,14 +25,24 @@ const mediaTypes = new Map([
   ['.txt', 'text/plain; charset=utf-8'],
 ]);
 
+/**
+ * Origins that may show the studio in a frame: ROUTECORE_EMBED_ORIGINS, a list of loopback HTTP origins
+ * (an application on the same computer that hosts the studio as a panel). Anything else is ignored, so the
+ * studio stays unframeable by default and can never be framed by a remote page.
+ */
+export function embedOrigins(value = process.env.ROUTECORE_EMBED_ORIGINS) {
+  return String(value || '').split(/[\s,]+/).filter((origin) => /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(origin));
+}
+
 function securityHeaders(response) {
+  const embedders = embedOrigins();
   response.setHeader('X-Content-Type-Options', 'nosniff');
-  response.setHeader('X-Frame-Options', 'DENY');
+  if (!embedders.length) response.setHeader('X-Frame-Options', 'DENY');
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
   response.setHeader(
     'Content-Security-Policy',
-    `default-src 'self'; script-src 'self' '${importMapCspHash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`,
+    `default-src 'self'; script-src 'self' '${importMapCspHash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors ${embedders.length ? embedders.join(' ') : "'none'"}; form-action 'self'`,
   );
   response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 }

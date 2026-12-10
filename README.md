@@ -51,6 +51,42 @@ node apps/studio/server/main.mjs --open --project ./RouteCore-Demonstration.rout
 
 The server binds only to `127.0.0.1` or `::1`. By default, non-portable direct launches keep settings and libraries in `~/.routecore`; set `ROUTECORE_HOME` to choose another local directory. RouteCore writes new projects as `.routecore` files and can open legacy `.ohcad` project files without conversion.
 
+## Import a netlist
+
+Another tool that knows what is connected to what (a schematic editor, a simulator) can hand that over as a
+small JSON netlist; RouteCore makes a project of it, with a component for every part, a pin bank per side and a
+wire for every connection:
+
+```bash
+node scripts/import-netlist.mjs netlist.json --output harness.routecore [--force]
+```
+
+```json
+{ "name": "Drive",
+  "components": [
+    { "id": "A1", "kind": "device", "title": "Controller", "x": 100, "y": 80,
+      "pins": [ { "id": "pwm", "function": "PWM", "side": "east", "class": "signal-output" } ] },
+    { "id": "M1", "kind": "passive", "pins": [ { "id": "in", "side": "west", "class": "signal-input" } ] } ],
+  "wires": [ { "from": { "component": "A1", "pin": "pwm" }, "to": { "component": "M1", "pin": "in" },
+               "label": "pwm", "color": "#2563eb" } ] }
+```
+
+Components without a position are placed on a grid; a pin carries as many wires as the netlist gives it; wires
+that name a missing pin are skipped and reported. `createProjectFromNetlist` and `applyNetlist` are exported for
+use from Node.
+
+## Showing the studio inside another local application
+
+The studio refuses to be shown in a frame (`X-Frame-Options: DENY`, `frame-ancestors 'none'`). A host
+application on the same computer can be allowed by its origin:
+
+```bash
+ROUTECORE_EMBED_ORIGINS="http://127.0.0.1:8700 http://localhost:8700" node apps/studio/server/main.mjs
+```
+
+Only loopback HTTP origins with a port are accepted; anything else in the list is ignored, so a remote page can
+never frame the studio.
+
 ## Build and test
 
 TypeScript 5.8 or newer is needed only to rebuild from source.

@@ -1,4 +1,6 @@
 import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { applyNetlist, createProjectFromNetlist } from './netlist.mjs';
 import { AppDatabase } from './app-database.mjs';
 import { ProjectDatabase } from './project-database.mjs';
 import {
@@ -48,6 +50,26 @@ export class ProjectService {
     const meta = this.project.getMeta();
     this.appDatabase.recordRecentProject(meta, path);
     return this.project.getWorkspace();
+  }
+
+  /**
+   * Commit a staged netlist as a whole: into a new project file (the default), or into the open model as one
+   * saved change, which is one entry of the command history.
+   */
+  importNetlist(netlist, options = {}) {
+    if (options.target === 'current') {
+      const project = this.requireProject();
+      const editor = project.loadEditorDocument({});
+      const report = applyNetlist(editor.document, netlist);
+      project.saveEditorDocument({ modelId: editor.modelId, pageId: editor.pageId, viewKind: editor.viewKind,
+        document: editor.document, selectedEntities: [], reason: `import ${netlist.source || 'netlist'}` });
+      return { path: project.path, target: 'current', ...report };
+    }
+    const path = normalizeProjectPath(options.path, netlist.name || 'Imported harness');
+    if (this.project && resolve(this.project.path) === path) { this.project.close(); this.project = null; }
+    const report = createProjectFromNetlist(netlist, path, { force: options.replace === true });
+    this.openProject(path);
+    return { target: 'new', ...report };
   }
 
   openProject(path) {

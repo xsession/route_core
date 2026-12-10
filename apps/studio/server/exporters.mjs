@@ -4,6 +4,9 @@ import {
   renderEditorSvg,
 } from '../../../packages/harness-editor-core/dist/index.js';
 import { buildFormboardPdf } from './pdf.mjs';
+import { deriveNets, validateProject } from './design-rules.mjs';
+import { WIREVIZ_CODES, parseCsv } from './importers.mjs';
+import { buildWorkbook } from './xlsx.mjs';
 
 function csvCell(value) {
   const text = value == null ? '' : String(value);
@@ -110,7 +113,16 @@ export function availableExports() {
     { id: 'tools-csv', label: 'Tools and fixtures CSV', extension: 'csv', mediaType: 'text/csv' },
     { id: 'formboard-json', label: 'Digital formboard JSON (1:1 panels)', extension: 'json', mediaType: 'application/json' },
     { id: 'formboard-pdf', label: 'Formboard PDF (one page per panel)', extension: 'pdf', mediaType: 'application/pdf' },
-    { id: 'netlist-json', label: 'Connectivity netlist JSON', extension: 'json', mediaType: 'application/json' },
+    { id: 'netlist-json', label: 'Connectivity netlist JSON (with derived nets)', extension: 'json', mediaType: 'application/json' },
+    { id: 'wire-list-csv', label: 'Wire list CSV', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'termination-schedule-csv', label: 'Termination schedule CSV', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'net-table-csv', label: 'Net table CSV (transitive continuity)', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'validation-csv', label: 'Design-rule findings CSV', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'validation-json', label: 'Design-rule findings JSON', extension: 'json', mediaType: 'application/json' },
+    { id: 'bom-json', label: 'Bill of materials JSON', extension: 'json', mediaType: 'application/json' },
+    { id: 'cut-list-json', label: 'Wire cut list JSON', extension: 'json', mediaType: 'application/json' },
+    { id: 'workbook-xlsx', label: 'Manufacturing workbook XLSX (all tables)', extension: 'xlsx', mediaType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    { id: 'wireviz-yaml', label: 'WireViz YAML harness', extension: 'yml', mediaType: 'application/yaml' },
   ];
 }
 
@@ -396,12 +408,176 @@ export function generateExport(project, format, options = {}) {
           target: wire.target,
         };
       }),
+      nets: deriveNets(document).map((net) => ({ id: net.id, signals: net.signals, conductors: net.wireIds, pins: net.pins })),
     };
     return {
       filename: `${safeName}-netlist.json`,
       mediaType: 'application/json; charset=utf-8',
       body: `${JSON.stringify(payload, null, 2)}\n`,
     };
+  }
+
+  const json = (suffix, payload) => ({ filename: `${safeName}-${suffix}.json`, mediaType: 'application/json; charset=utf-8', body: `${JSON.stringify(payload, null, 2)}\n` });
+  const table = (suffix, rows) => ({ filename: `${safeName}-${suffix}.csv`, mediaType: 'text/csv; charset=utf-8', body: csv(rows) });
+  const end = (endpoint) => {
+    if (endpoint.kind !== 'port') return [endpointName(document, endpoint), '', ''];
+    const component = document.components[endpoint.componentId];
+    const port = component?.ports.find((candidate) => candidate.id === endpoint.portId);
+    return [component?.designator || endpoint.componentId, port?.label || endpoint.portId, port?.function || ''];
+  };
+  const colourOf = (wire) => {
+    const pattern = wire.style?.pattern || {};
+    return [pattern.color, pattern.secondaryColor || pattern.stripeColor || pattern.tracerColor].filter(Boolean).join('/');
+  };
+
+  if (format === 'wire-list-csv') {
+    const formboard = project.getFormboard(editor.modelId);
+    const lengths = new Map(formboard.wires.map((wire) => [wire.wireId, wire]));
+    const netOf = new Map();
+    for (const net of deriveNets(document)) for (const id of net.wireIds) netOf.set(id, net.id);
+    return table('wire-list', [
+      ['Item', 'Wire ID', 'Label', 'Signal', 'Net', 'Kind', 'From', 'From pin', 'From function', 'To', 'To pin', 'To function', 'Colour', 'Pattern', 'Routed length', 'Set length', 'Unit'],
+      ...document.wireOrder.map((id, index) => {
+        const wire = document.wires[id];
+        return [index + 1, id, wire.label || '', wire.signal || '', netOf.get(id) || '', wire.kind, ...end(wire.source), ...end(wire.target),
+          colourOf(wire), wire.style?.pattern?.kind || 'solid', lengths.get(id)?.routedLengthMm ?? '', lengths.get(id)?.setLengthMm ?? '', document.metadata?.units || 'mm'];
+      }),
+    ]);
+  }
+
+  if (format === 'termination-schedule-csv') {
+    const accessories = new Map();
+    for (const item of project.listBomItems(editor.modelId)) {
+      if (item.entityKind === 'conductor' && item.role !== 'primary') accessories.set(`${item.entityId}:${item.role}`, item);
+    }
+    const rows = [];
+    for (const componentId of document.componentOrder) {
+      const component = document.components[componentId];
+      for (const port of component.ports) {
+        for (const id of document.wireOrder) {
+          const wire = document.wires[id];
+          for (const [side, endpoint] of [['source', wire.source], ['target', wire.target]]) {
+            if (endpoint.kind !== 'port' || endpoint.componentId !== componentId || endpoint.portId !== port.id) continue;
+            const part = accessories.get(`${id}:${side}-terminal`) || accessories.get(`${id}:terminal`) || accessories.get(`${id}:contact`);
+            rows.push([component.designator, port.label, port.function || '', port.electricalClass, id, wire.label || '', wire.signal || '', colourOf(wire),
+              side === 'source' ? 'A' : 'B', part?.partNumber || '', part?.description || '', '']);
+          }
+        }
+      }
+    }
+    return table('termination-schedule', [
+      ['Component', 'Pin', 'Function', 'Electrical class', 'Wire ID', 'Wire label', 'Signal', 'Colour', 'Wire end', 'Contact part number', 'Contact', 'Done'],
+      ...rows,
+    ]);
+  }
+
+  if (format === 'net-table-csv') {
+    return table('net-table', [
+      ['Net', 'Signals', 'Pins', 'Conductors', 'Pin list', 'Conductor list'],
+      ...deriveNets(document).map((net) => [net.id, net.signals.join(' | '), net.pins.length, net.wireIds.length,
+        net.pins.map((pin) => `${pin.designator}.${pin.pin}`).join(' '), net.wireIds.join(' ')]),
+    ]);
+  }
+
+  if (format === 'validation-csv' || format === 'validation-json') {
+    const report = validateProject(project, { modelId: editor.modelId, pageId: editor.pageId, viewKind: editor.viewKind });
+    if (format === 'validation-json') return json('validation', { ...report, nets: undefined });
+    return table('validation', [
+      ['Severity', 'Rule', 'Group', 'Title', 'Message', 'Entities', 'Waived', 'Waiver reason', 'Fingerprint'],
+      ...report.findings.map((finding) => [finding.severity, finding.ruleId, finding.group, finding.title, finding.message,
+        finding.entities.map((entity) => `${entity.kind}:${entity.id}`).join(' '), finding.waived ? 'yes' : '', finding.waiverReason || '', finding.fingerprint]),
+    ]);
+  }
+
+  if (format === 'bom-json') {
+    return json('bom', { schema: 'routecore-bom/1', project: meta.name, modelId: editor.modelId, items: autoBomRows(document, project.listBomItems(editor.modelId)) });
+  }
+
+  if (format === 'cut-list-json') {
+    const formboard = project.getFormboard(editor.modelId);
+    return json('cut-list', {
+      schema: 'routecore-cut-list/1', project: meta.name, modelId: editor.modelId, units: 'mm', setLengthStepMm: formboard.config.setLengthStepMm,
+      totals: formboard.totals,
+      wires: formboard.wires.map((wire) => ({ wireId: wire.wireId, label: wire.label, signal: wire.signal, from: wire.from, to: wire.to,
+        routedLengthMm: wire.routedLengthMm, setLengthMm: wire.setLengthMm, bendCount: wire.bendCount, status: wire.status })),
+    });
+  }
+
+  if (format === 'workbook-xlsx') {
+    const sheets = [
+      ['BOM', 'bom-csv'], ['Connection Table', 'connection-table-csv'], ['Wire List', 'wire-list-csv'], ['Cut List', 'cut-list-csv'],
+      ['Termination Schedule', 'termination-schedule-csv'], ['Pinout', 'pinout-csv'], ['Net Table', 'net-table-csv'],
+      ['Continuity', 'continuity-csv'], ['Tools', 'tools-csv'], ['Validation', 'validation-csv'],
+    ].map(([name, id]) => ({
+      name,
+      rows: parseCsv(generateExport(project, id, options).body, ',').map((row, index) => (index === 0 ? row : row.map((cell) => (/^-?\d+(\.\d+)?$/.test(cell) && !/^0\d/.test(cell) ? Number(cell) : cell)))),
+    }));
+    const revisions = project.listRevisions(editor.modelId);
+    sheets.push({ name: 'Revision Summary', rows: [['Revision', 'Message', 'State', 'Created', 'Released', 'Errors', 'Warnings'], ...revisions.map((revision) => [revision.name || revision.id, revision.message || '', revision.lifecycleState || '', revision.createdAt || '', revision.releasedAt || '', revision.validation?.error ?? '', revision.validation?.warning ?? ''])] });
+    return { filename: `${safeName}-workbook.xlsx`, mediaType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', encoding: 'binary', body: buildWorkbook(sheets) };
+  }
+
+  if (format === 'wireviz-yaml') {
+    // WireViz knows connectors, cables and connection sets. Each component becomes a connector; the conductors
+    // between one pair of components become one bundle. Routing, styles beyond the base colour, labels and
+    // parts do not fit the format and are left out.
+    const quote = (value) => JSON.stringify(String(value ?? ''));
+    const names = new Map();
+    const taken = new Set();
+    for (const id of document.componentOrder) {
+      const wanted = String(document.components[id].designator || id).replace(/[^A-Za-z0-9_.-]+/g, '_') || 'X';
+      let name = wanted;
+      for (let n = 2; taken.has(name); n += 1) name = `${wanted}_${n}`;
+      taken.add(name);
+      names.set(id, name);
+    }
+    const lines = ['# WireViz harness written by RouteCore', 'metadata:', `  title: ${quote(meta.name)}`, 'connectors:'];
+    for (const id of document.componentOrder) {
+      const component = document.components[id];
+      lines.push(`  ${names.get(id)}:`);
+      if (component.labels?.title) lines.push(`    type: ${quote(component.labels.title)}`);
+      if (component.labels?.partNumber) lines.push(`    pn: ${quote(component.labels.partNumber)}`);
+      lines.push(`    pincount: ${Math.max(1, component.ports.length)}`);
+      if (component.ports.length) lines.push(`    pinlabels: [${component.ports.map((port) => quote(port.function ? `${port.label} ${port.function}` : port.label)).join(', ')}]`);
+    }
+    const groups = new Map();
+    const loose = [];
+    for (const id of document.wireOrder) {
+      const wire = document.wires[id];
+      if (wire.source.kind !== 'port' || wire.target.kind !== 'port') { loose.push(id); continue; }
+      const key = `${wire.source.componentId}\u0000${wire.target.componentId}`;
+      groups.set(key, [...(groups.get(key) || []), wire]);
+    }
+    const formboard = project.getFormboard(editor.modelId);
+    const lengths = new Map(formboard.wires.map((wire) => [wire.wireId, wire.setLengthMm]));
+    const pinNumber = (endpoint) => document.components[endpoint.componentId].ports.findIndex((port) => port.id === endpoint.portId) + 1;
+    const code = (hex) => {
+      const value = String(hex || '').toLowerCase();
+      if (WIREVIZ_CODES[value]) return WIREVIZ_CODES[value];
+      if (!/^#[0-9a-f]{6}$/.test(value)) return 'GY';
+      const rgb = (text) => [1, 3, 5].map((at) => parseInt(text.slice(at, at + 2), 16));
+      const [r, g, b] = rgb(value);
+      return Object.entries(WIREVIZ_CODES).map(([known, name]) => { const [x, y, z] = rgb(known); return [name, (r - x) ** 2 + (g - y) ** 2 + (b - z) ** 2]; }).sort((a, c) => a[1] - c[1])[0][0];
+    };
+    const sets = [];
+    lines.push('cables:');
+    let index = 0;
+    for (const wires of groups.values()) {
+      index += 1;
+      const name = `W${index}`;
+      const length = Math.max(0, ...wires.map((wire) => lengths.get(wire.id) || 0));
+      lines.push(`  ${name}:`, '    category: bundle', `    wirecount: ${wires.length}`);
+      if (length) lines.push(`    length: ${Number((length / 1000).toFixed(3))}`);
+      lines.push(`    colors: [${wires.map((wire) => code(wire.style?.pattern?.color)).join(', ')}]`,
+        `    wirelabels: [${wires.map((wire) => quote(wire.label || wire.signal || wire.id)).join(', ')}]`);
+      sets.push(['  -', `    - ${names.get(wires[0].source.componentId)}: [${wires.map((wire) => pinNumber(wire.source)).join(', ')}]`,
+        `    - ${name}: [${wires.map((_, at) => at + 1).join(', ')}]`,
+        `    - ${names.get(wires[0].target.componentId)}: [${wires.map((wire) => pinNumber(wire.target)).join(', ')}]`]);
+    }
+    if (!groups.size) lines.push('  {}');
+    lines.push('connections:', ...(sets.length ? sets.flat() : ['  []']));
+    if (loose.length) lines.push(`# Left out, an end is not on a pin: ${loose.join(', ')}`);
+    return { filename: `${safeName}-wireviz.yml`, mediaType: 'application/yaml; charset=utf-8', body: `${lines.join('\n')}\n` };
   }
 
   throw new Error(`Unsupported export format: ${format}`);

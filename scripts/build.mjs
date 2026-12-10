@@ -71,7 +71,9 @@ for (const file of runtimeFiles) {
   const text = readFileSync(file, 'utf8');
   for (const match of text.matchAll(/https?:\/\/[^\s"'`<>]+/g)) {
     const value = match[0];
-    if (value.startsWith('http://www.w3.org/2000/svg') || value.startsWith('http://127.0.0.1') || value.startsWith('http://${')) continue;
+    // XML namespace names are identifiers, never fetched: SVG, and SpreadsheetML in the workbook writer.
+    if (value.startsWith('http://www.w3.org/2000/svg') || value.startsWith('http://schemas.openxmlformats.org/')
+      || value.startsWith('http://127.0.0.1') || value.startsWith('http://${')) continue;
     remoteReferences.push(`${file.slice(root.length + 1)}: ${value}`);
   }
 }

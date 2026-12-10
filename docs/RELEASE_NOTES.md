@@ -1,5 +1,14 @@
 # RouteCore Offline Studio 0.4.0 — Release Notes
 
+## Unreleased (after 0.4.0)
+
+- Design-rule checking with derived nets, severity policy and waivers; shown in the Problems tab.
+- Imports: wiring schedule CSV, KiCad netlist, WireViz YAML, neutral netlist; staged, then committed as one change.
+- Nine more exports: wire list, termination schedule, net table, validation (CSV, JSON), BOM JSON, cut list JSON,
+  manufacturing workbook XLSX, WireViz YAML. The netlist export carries the nets.
+- Command line tool `scripts/routecore.mjs` and MCP server `scripts/mcp-server.mjs`.
+- An import into an open model wires to the pins that exist and renames conductor ids that are in use.
+
 ## RouteCore product-name migration
 
 Version 0.4.0 adopts **RouteCore** as the permanent project and product name. The rename is applied to the application shell, command-line output, portable launchers, package metadata, TypeScript package namespace, project-file defaults, export schemas, SVG namespaces, documentation, examples, tests, manifests, and release archives.

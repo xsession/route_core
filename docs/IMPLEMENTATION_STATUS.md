@@ -1,6 +1,6 @@
 # RouteCore Offline Studio — Implementation Status
 
-Version: 0.4.0  
+Version: 0.4.0, with the automation additions of 2026-12-10  
 Date: 2026-08-26
 
 ## Release classification
@@ -27,7 +27,10 @@ It is also not yet presented as a production-certified replacement for every wor
 - Validation feedback for routing, endpoint, geometry, radius, and document-integrity conditions.
 - Local component and cable libraries in an application SQLite database.
 - Project-local BOM assignments, immutable revisions, command-level non-destructive history checkout, checkpoints, a 500-state rolling recovery window, normalized projections, generated-assembly mappings, and integrity checks.
-- Eight offline exports: editor JSON, project interchange JSON, SVG, BOM CSV, cut-list CSV, pinout CSV, continuity CSV, and netlist JSON.
+- Twenty-one offline exports: editor JSON, project interchange JSON, SVG, BOM (CSV, JSON), cut list (CSV, JSON), wire list, termination schedule, net table, pinout, continuity, connection table, tools, formboard (JSON, PDF), netlist JSON with derived nets, design-rule findings (CSV, JSON), a manufacturing workbook (XLSX) and WireViz YAML.
+- Design-rule checking (sixteen structural, electrical, manufacturing, data and documentation rules over derived nets) with a per-project severity policy and waivers by finding fingerprint.
+- Staged imports of wiring schedules (CSV), KiCad netlists, WireViz YAML and neutral netlists, committed as one change into a new project or the open model.
+- A command line tool (`scripts/routecore.mjs`) and a local MCP server over stdio (`scripts/mcp-server.mjs`). Details and what is still open: [AUTOMATION.md](./AUTOMATION.md).
 
 ## Persistence architecture
 
@@ -51,6 +54,7 @@ It is also not yet presented as a production-certified replacement for every wor
 - Native Tauri/Electron packaging, platform signing, installers, and automatic local updates are not part of this release archive.
 - Multi-user real-time collaboration and optional self-hosted synchronization are not implemented.
 - Native importers for proprietary commercial CAD formats are not implemented.
+- Drawing export as PNG and multi-page PDF, tables as PDF, XLSX import, the SDKs, the plugin host and the session-bound MCP tools are not implemented (see AUTOMATION.md, section 6).
 - Formal ERP/PLM exchange certification and customer-specific manufacturing rules are not included.
 - Full WCAG and keyboard-only accessibility audit remains to be completed.
 - Stress qualification on projects with tens of thousands of components and conductors remains to be completed.

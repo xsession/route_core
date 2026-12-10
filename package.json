@@ -12,7 +12,13 @@
     "check": "npm run build && npm test",
     "benchmark:editor": "npm run build && node scripts/benchmark-editor.mjs",
     "demo:project": "node scripts/create-demo-project.mjs",
+    "cli": "node scripts/routecore.mjs",
+    "mcp": "node scripts/mcp-server.mjs",
     "package": "node scripts/package.mjs"
+  },
+  "bin": {
+    "routecore": "scripts/routecore.mjs",
+    "routecore-mcp": "scripts/mcp-server.mjs"
   },
   "engines": {
     "node": ">=22.5"

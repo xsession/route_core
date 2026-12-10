@@ -134,6 +134,7 @@ class StudioApplication {
     activeLeftTab = 'explorer';
     activeRightTab = 'properties';
     activeBottomTab = 'problems';
+    designRuleFindings = [];
     bottomOpen = true;
     theme = 'dark';
     libraryQuery = '';
@@ -860,6 +861,7 @@ class StudioApplication {
         <table class="data-table"><thead><tr><th>Severity</th><th>Code</th><th>Message</th><th>Entities</th></tr></thead><tbody>${issues.map((issue) => `
           <tr class="problem-row" data-issue-id="${escapeAttribute(issue.id)}"><td class="severity-${escapeAttribute(issue.severity)}">${escapeHtml(issue.severity.toUpperCase())}</td><td class="mono">${escapeHtml(issue.code)}</td><td>${escapeHtml(issue.message)}</td><td class="mono">${escapeHtml(issue.entityIds.join(', '))}</td></tr>`).join('')}</tbody></table>`
                 : '<div class="panel-empty success-panel">No validation issues. The current visual model is internally consistent.</div>';
+            await this.renderDesignRuleFindings(root);
             return;
         }
         if (this.activeBottomTab === 'nets') {
@@ -1663,6 +1665,26 @@ class StudioApplication {
                 checkoutButton.disabled = false;
                 toast('Checkout failed', errorMessage(error), 'error');
                 this.setStatus(`Checkout failed: ${errorMessage(error)}`, 'error');
+            }
+            return;
+        }
+        const waive = target.closest('[data-waive]');
+        if (waive) {
+            try {
+                await this.toggleWaiver(waive.dataset.waive || '', waive.dataset.waived === '1');
+            }
+            catch (error) {
+                this.setStatus(errorMessage(error), 'error');
+            }
+            return;
+        }
+        const findingRow = target.closest('[data-finding]');
+        if (findingRow) {
+            const finding = this.designRuleFindings.find((value) => value.fingerprint === findingRow.dataset.finding);
+            const refs = (finding?.entities || []).map((entity) => entityRefForId(this.host.engine.document, entity.id)).filter((value) => Boolean(value));
+            if (refs.length) {
+                this.host.select(refs);
+                this.host.centerOnSelection();
             }
             return;
         }
@@ -3324,6 +3346,94 @@ class StudioApplication {
             },
         });
     }
+    /** Design-rule findings of the saved model, under the editor's own issues in the Problems tab. */
+    async renderDesignRuleFindings(root) {
+        const modelId = this.workspace.workspace.activeModelId || '';
+        let report;
+        try {
+            report = await this.api.get(`/api/project/validation?modelId=${encodeURIComponent(modelId)}`);
+        }
+        catch (error) {
+            this.log('error', `Could not run the design rules: ${errorMessage(error)}`);
+            return;
+        }
+        if (this.activeBottomTab !== 'problems')
+            return;
+        this.designRuleFindings = report.findings.filter((finding) => finding.group !== 'geometry');
+        if (!this.designRuleFindings.length)
+            return;
+        const summary = report.summary;
+        root.querySelector('.design-rule-findings')?.remove(); // two renders may overlap: the later one wins
+        const section = document.createElement('div');
+        section.className = 'design-rule-findings';
+        section.innerHTML = `
+      <div class="panel-subtitle">Design rules (saved model): ${summary.error + summary.blocker} errors, ${summary.warning} warnings, ${summary.info} notes, ${summary.waived} waived</div>
+      <table class="data-table"><thead><tr><th>Severity</th><th>Rule</th><th>Message</th><th>Entities</th><th></th></tr></thead><tbody>${this.designRuleFindings.map((finding) => `
+        <tr class="problem-row" data-finding="${escapeAttribute(finding.fingerprint)}"><td class="severity-${escapeAttribute(finding.waived ? 'info' : finding.severity === 'blocker' ? 'error' : finding.severity)}">${escapeHtml(finding.waived ? 'WAIVED' : finding.severity.toUpperCase())}</td><td class="mono" title="${escapeAttribute(finding.title)}">${escapeHtml(finding.ruleId)}</td><td>${escapeHtml(finding.message)}${finding.waived && finding.waiverReason ? ` <em>(${escapeHtml(finding.waiverReason)})</em>` : ''}</td><td class="mono">${escapeHtml(finding.entities.map((entity) => entity.id).join(', '))}</td><td><button class="btn btn-ghost btn-small" data-waive="${escapeAttribute(finding.fingerprint)}" data-waived="${finding.waived ? '1' : ''}">${finding.waived ? 'Unwaive' : 'Waive'}</button></td></tr>`).join('')}</tbody></table>`;
+        if (root.querySelector('.success-panel'))
+            root.innerHTML = '';
+        root.append(section);
+    }
+    async toggleWaiver(fingerprint, waived) {
+        let reason = '';
+        if (!waived) {
+            const answer = window.prompt('Reason for the waiver (it is kept in the project and shown in the validation export):', '');
+            if (answer === null)
+                return;
+            reason = answer;
+        }
+        await this.api.put('/api/project/design-rules/waiver', { fingerprint, reason, remove: waived });
+        await this.renderBottomPanel();
+    }
+    async importWiringDialog() {
+        const formats = await this.api.get('/api/imports');
+        const body = `
+      <div class="form-grid">
+        ${fieldRow('File', `<input id="import-wiring-file" class="form-control" type="file" accept="${escapeAttribute(formats.flatMap((format) => format.extensions.map((extension) => `.${extension}`)).join(','))}" />`, { stacked: true })}
+        ${fieldRow('Format', `<select id="import-wiring-format" class="form-control"><option value="">Detect from the file</option>${formats.map((format) => `<option value="${escapeAttribute(format.id)}">${escapeHtml(format.label)}</option>`).join('')}</select>`, { stacked: true })}
+        ${fieldRow('Into', '<select id="import-wiring-target" class="form-control"><option value="current">The open model (one undoable change)</option><option value="new">A new project</option></select>', { stacked: true })}
+        <div class="callout">Wiring schedules (CSV: From, From pin, To, To pin, Signal, Colour), KiCad netlists, WireViz files and neutral netlists. The file is read and checked first; you see what it holds before anything is written.</div>
+      </div>`;
+        const staged = await this.modal.open({
+            title: 'Import wiring data',
+            subtitle: 'Step 1 of 2: read and check',
+            body,
+            confirmLabel: 'Check file',
+            onConfirm: async ({ body: root }) => {
+                const file = query('#import-wiring-file', root).files?.[0];
+                if (!file)
+                    throw new Error('Choose a file.');
+                const text = await file.text();
+                const format = query('#import-wiring-format', root).value;
+                const target = query('#import-wiring-target', root).value;
+                const preview = await this.api.post('/api/import/preview', { text, filename: file.name, format: format || undefined });
+                return { text, filename: file.name, format: preview.format, target, preview };
+            },
+        });
+        if (!staged)
+            return;
+        const { preview } = staged;
+        const committed = await this.modal.open({
+            title: 'Import wiring data',
+            subtitle: `Step 2 of 2: ${staged.filename} (${preview.format})`,
+            body: `
+        <div class="metrics-grid"><div><strong>${preview.summary.components}</strong><span>components</span></div><div><strong>${preview.summary.pins}</strong><span>pins</span></div><div><strong>${preview.summary.wires}</strong><span>conductors</span></div></div>
+        ${preview.summary.skipped ? `<div class="callout warning">${preview.summary.skipped} conductors cannot be placed and are skipped.</div>` : ''}
+        ${preview.warnings.length ? `<div class="callout warning"><strong>${preview.warnings.length} remarks</strong><br />${preview.warnings.slice(0, 12).map(escapeHtml).join('<br />')}${preview.warnings.length > 12 ? '<br />…' : ''}</div>` : '<div class="callout">The file was read without remarks.</div>'}
+        <div class="callout">${staged.target === 'current' ? 'Everything is added to the open model as one change. Entities whose id exists already are skipped.' : `A new project "${escapeHtml(preview.name)}" is created and opened.`}</div>`,
+            confirmLabel: 'Import',
+            onConfirm: async () => {
+                await this.saveNow(true);
+                return this.api.post('/api/import/commit', { text: staged.text, filename: staged.filename, format: staged.format, target: staged.target });
+            },
+        });
+        if (!committed)
+            return;
+        const workspace = await this.api.get('/api/project/workspace');
+        await this.adoptWorkspace(workspace, `Imported ${committed.components} components and ${committed.wires} conductors.`);
+        for (const warning of committed.warnings)
+            this.log('warning', warning);
+    }
     async importEditorDialog() {
         const body = `
       <div class="form-grid">
@@ -3464,6 +3574,7 @@ class StudioApplication {
                 { label: 'Revision history…', icon: '↺', action: () => this.revisionsDialog() },
                 { separator: true },
                 { label: 'Import editor JSON…', icon: '⇥', action: () => this.importEditorDialog() },
+                { label: 'Import wiring data…', icon: '⇥', action: () => this.importWiringDialog() },
                 { label: 'Export…', icon: '⇱', shortcut: 'Ctrl+Shift+E', action: () => this.exportsDialog() },
             ],
             edit: [

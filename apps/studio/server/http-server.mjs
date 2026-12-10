@@ -4,6 +4,8 @@ import { createServer } from 'node:http';
 import { extname, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { availableExports, generateExport } from './exporters.mjs';
+import { RULES, setWaiver, validateProject } from './design-rules.mjs';
+import { IMPORT_FORMATS, detectFormat, stageImport } from './importers.mjs';
 
 const publicDirectory = fileURLToPath(new URL('../public/', import.meta.url));
 const maximumBodyBytes = 24 * 1024 * 1024;
@@ -375,6 +377,44 @@ async function handleApi(service, request, response, url) {
   }
   if (method === 'PUT' && path === '/api/settings') {
     jsonResponse(response, 200, service.appDatabase.setSettings(await readBody(request)));
+    return true;
+  }
+  if (method === 'GET' && path === '/api/project/validation') {
+    jsonResponse(response, 200, validateProject(project(), {
+      modelId: url.searchParams.get('modelId') || undefined,
+      pageId: url.searchParams.get('pageId') || undefined,
+      viewKind: url.searchParams.get('viewKind') || undefined,
+    }));
+    return true;
+  }
+  if (method === 'GET' && path === '/api/project/design-rules') {
+    jsonResponse(response, 200, { rules: RULES, policy: project().getProjectSetting('designRules', {}) || {} });
+    return true;
+  }
+  if (method === 'PUT' && path === '/api/project/design-rules/waiver') {
+    const body = await readBody(request);
+    if (!body.fingerprint) throw new Error('A waiver needs the fingerprint of a finding.');
+    jsonResponse(response, 200, setWaiver(project(), body.fingerprint, body.remove ? null : String(body.reason || '')));
+    return true;
+  }
+  if (method === 'GET' && path === '/api/imports') {
+    jsonResponse(response, 200, IMPORT_FORMATS);
+    return true;
+  }
+  if (method === 'POST' && path === '/api/import/preview') {
+    const body = await readBody(request);
+    const format = body.format || detectFormat(body.filename, body.text);
+    const staged = stageImport(format, String(body.text ?? ''), { name: body.name, columns: body.columns, refs: body.refs });
+    jsonResponse(response, 200, { format: staged.format, summary: staged.summary, warnings: staged.warnings, name: staged.netlist.name,
+      components: staged.netlist.components.map((component) => ({ id: component.id, kind: component.kind, pins: component.pins.length })) });
+    return true;
+  }
+  if (method === 'POST' && path === '/api/import/commit') {
+    const body = await readBody(request);
+    const format = body.format || detectFormat(body.filename, body.text);
+    const staged = stageImport(format, String(body.text ?? ''), { name: body.name, columns: body.columns, refs: body.refs });
+    const result = service.importNetlist(staged.netlist, { path: body.path, replace: body.replace === true, target: body.target });
+    jsonResponse(response, 200, { ...result, summary: staged.summary, warnings: [...staged.warnings, ...result.warnings] });
     return true;
   }
   if (method === 'GET' && path === '/api/exports') {

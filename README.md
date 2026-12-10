@@ -12,6 +12,10 @@ RouteCore Offline Studio is a working offline-first wiring-harness visual editor
 - Background-aware label contrast keeps default annotations readable in both light and dark application themes while preserving explicit engineering colors.
 - Local component and cable libraries, reusable Cable Creator and Component Creator, core-to-conductor assignment, BOM assignments, and manufacturing metadata.
 - Plan Layout and Schematic views, generated Assembly models with stable origin mappings, immutable revisions, non-destructive command-history checkout, project checkpoints, integrity checks, and eight local exports.
+- Design-rule checking with derived nets, a severity policy and waivers; findings in the Problems tab and in the exports.
+- Imports of wiring schedules (CSV), KiCad netlists, WireViz files and neutral netlists, checked before they are committed as one change.
+- Twenty-one exports, among them wire list, termination schedule, net table, a manufacturing workbook (XLSX) and WireViz.
+- A command line tool and a local MCP server for scripts and agents. See [docs/AUTOMATION.md](docs/AUTOMATION.md).
 - Loopback-only HTTP runtime, strict CSP, no telemetry, no accounts, no cloud API, no external fonts, and no runtime package dependencies.
 
 ## Run
@@ -74,6 +78,19 @@ node scripts/import-netlist.mjs netlist.json --output harness.routecore [--force
 Components without a position are placed on a grid; a pin carries as many wires as the netlist gives it; wires
 that name a missing pin are skipped and reported. `createProjectFromNetlist` and `applyNetlist` are exported for
 use from Node.
+
+## Command line and MCP
+
+```bash
+node scripts/routecore.mjs import schedule.csv --output cable.routecore
+node scripts/routecore.mjs project validate cable.routecore --fail-on warning
+node scripts/routecore.mjs project export cable.routecore --format workbook-xlsx,wire-list-csv --output out
+node scripts/mcp-server.mjs --read-only          # a Model Context Protocol server over stdio
+```
+
+Other sources: `--format kicad` (a KiCad `.net` file; `--refs '^J'` keeps the connectors), `--format wireviz`.
+`--into project.routecore` adds to an existing project instead of writing a new one. Commands, exit codes, the
+rules and the MCP tools are in [docs/AUTOMATION.md](docs/AUTOMATION.md).
 
 ## Showing the studio inside another local application
 

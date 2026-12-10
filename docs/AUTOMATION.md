@@ -45,6 +45,8 @@ them.
 A waived finding stays in the report, marked, with its reason, and does not count. A waiver ends by itself when
 the entities of the finding change, because the fingerprint changes.
 
+![Findings in the Problems tab](tutorial/images/08-problems.png)
+
 Where it shows: the Problems tab of the studio (under the editor's issues, for the saved model; a row selects
 its entities, a button waives), `GET /api/project/validation`, the `validation-csv` and `validation-json`
 exports, the Validation sheet of the workbook, `routecore project validate`, and the MCP tool `validate_design`.
@@ -88,6 +90,8 @@ Commit targets: a **new project**, or the **open model**, where the import is on
 of the command history. Into an open model, a component whose id exists is kept and the new conductors are wired
 to its pins (by pin id or pin label); a conductor id that is in use gets a new one. A file that cannot be parsed
 changes nothing.
+
+![The import preview](tutorial/images/15-import-step2.png)
 
 In the studio: File → Import wiring data… (step 1 reads and checks, step 2 shows counts and remarks and
 commits). API: `GET /api/imports`, `POST /api/import/preview`, `POST /api/import/commit` with

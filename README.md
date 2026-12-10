@@ -2,6 +2,13 @@
 
 RouteCore Offline Studio is a working offline-first wiring-harness visual editor built from the clean-room specification in `docs/`. It combines a framework-neutral TypeScript editor kernel with a local Node.js application server and a single-file SQLite `.routecore` project database.
 
+**New here? [The tutorial](docs/TUTORIAL.md)** goes from an empty project to exported manufacturing documents,
+with a [video](docs/tutorial/routecore-tutorial.mp4).
+
+![Drawing conductors from pin to pin](docs/tutorial/draw-wires.gif)
+
+![The design-rule findings in the Problems tab](docs/tutorial/images/08-problems.png)
+
 ## Implemented
 
 - Dense CAD shell with Explorer, local Library, BOM, Properties, Style, Rules, Problems, Connectivity, History, and Output docks.

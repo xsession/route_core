@@ -355,6 +355,9 @@ class StudioApplication {
             this.renderInspector();
             void this.renderBottomPanel();
             this.updateCommandStates();
+            // The 3-D view is offered once the model has a wire: redraw the tab row when that changes.
+            if (Boolean(document.wireOrder.length) !== Boolean(byId('view-tabs').querySelector('[data-spatial-view]')))
+                this.renderViewTabs();
         }
         this.updateDocumentStatus();
     }
@@ -3369,10 +3372,26 @@ class StudioApplication {
         section.innerHTML = `
       <div class="panel-subtitle">Design rules (saved model): ${summary.error + summary.blocker} errors, ${summary.warning} warnings, ${summary.info} notes, ${summary.waived} waived</div>
       <table class="data-table"><thead><tr><th>Severity</th><th>Rule</th><th>Message</th><th>Entities</th><th></th></tr></thead><tbody>${this.designRuleFindings.map((finding) => `
-        <tr class="problem-row" data-finding="${escapeAttribute(finding.fingerprint)}"><td class="severity-${escapeAttribute(finding.waived ? 'info' : finding.severity === 'blocker' ? 'error' : finding.severity)}">${escapeHtml(finding.waived ? 'WAIVED' : finding.severity.toUpperCase())}</td><td class="mono" title="${escapeAttribute(finding.title)}">${escapeHtml(finding.ruleId)}</td><td>${escapeHtml(finding.message)}${finding.waived && finding.waiverReason ? ` <em>(${escapeHtml(finding.waiverReason)})</em>` : ''}</td><td class="mono">${escapeHtml(finding.entities.map((entity) => entity.id).join(', '))}</td><td><button class="btn btn-ghost btn-small" data-waive="${escapeAttribute(finding.fingerprint)}" data-waived="${finding.waived ? '1' : ''}">${finding.waived ? 'Unwaive' : 'Waive'}</button></td></tr>`).join('')}</tbody></table>`;
+        <tr class="problem-row" data-finding="${escapeAttribute(finding.fingerprint)}"><td class="severity-${escapeAttribute(finding.waived ? 'info' : finding.severity === 'blocker' ? 'error' : finding.severity)}">${escapeHtml(finding.waived ? 'WAIVED' : finding.severity.toUpperCase())}</td><td class="mono" title="${escapeAttribute(finding.title)}">${escapeHtml(finding.ruleId)}</td><td>${escapeHtml(finding.message)}${finding.waived && finding.waiverReason ? ` <em>(${escapeHtml(finding.waiverReason)})</em>` : ''}</td><td class="mono">${escapeHtml(finding.entities.map((entity) => this.entityName(entity.id)).join(', '))}</td><td><button class="btn btn-ghost btn-small" data-waive="${escapeAttribute(finding.fingerprint)}" data-waived="${finding.waived ? '1' : ''}">${finding.waived ? 'Unwaive' : 'Waive'}</button></td></tr>`).join('')}</tbody></table>`;
         if (root.querySelector('.success-panel'))
             root.innerHTML = '';
         root.append(section);
+    }
+    /** A name a person reads for an entity id: the designator, designator.pin, or the conductor's label. */
+    entityName(id) {
+        const document = this.host.engine.document;
+        const component = document.components[id];
+        if (component)
+            return component.designator || id;
+        const wire = document.wires[id];
+        if (wire)
+            return wire.label || wire.signal || `wire ${document.wireOrder.indexOf(id) + 1}`;
+        for (const componentId of document.componentOrder) {
+            const port = document.components[componentId]?.ports.find((candidate) => candidate.id === id);
+            if (port)
+                return `${document.components[componentId]?.designator || componentId}.${port.label || id}`;
+        }
+        return id;
     }
     async toggleWaiver(fingerprint, waived) {
         let reason = '';

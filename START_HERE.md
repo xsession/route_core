@@ -2,7 +2,7 @@
 
 ## Windows
 
-1. Install Node.js 22 or newer.
+1. Install Node.js 22.5 or newer.
 2. Extract the release ZIP.
 3. Double-click `run.cmd`.
 4. The editor opens in the default browser and stores application settings in the release folder’s `data` directory.

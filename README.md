@@ -18,7 +18,7 @@ with a [video](docs/tutorial/routecore-tutorial.mp4).
 - Solid, stripe, tracer, dual, shield, and layered wire appearances with engineering colors preserved under selection and validation overlays.
 - Background-aware label contrast keeps default annotations readable in both light and dark application themes while preserving explicit engineering colors.
 - Local component and cable libraries, reusable Cable Creator and Component Creator, core-to-conductor assignment, BOM assignments, and manufacturing metadata.
-- Plan Layout and Schematic views, generated Assembly models with stable origin mappings, immutable revisions, non-destructive command-history checkout, project checkpoints, integrity checks, and eight local exports.
+- Plan Layout and Schematic views, generated Assembly models with stable origin mappings, immutable revisions, non-destructive command-history checkout, project checkpoints and integrity checks.
 - Design-rule checking with derived nets, a severity policy and waivers; findings in the Problems tab and in the exports.
 - Imports of wiring schedules (CSV), KiCad netlists, WireViz files and neutral netlists, checked before they are committed as one change.
 - Twenty-one exports, among them wire list, termination schedule, net table, a manufacturing workbook (XLSX) and WireViz.
@@ -27,7 +27,7 @@ with a [video](docs/tutorial/routecore-tutorial.mp4).
 
 ## Run
 
-Requirements: Node.js 22 or newer. The packaged release already includes compiled frontend and editor-core JavaScript; no `npm install` step is required.
+Requirements: Node.js 22.5 or newer (RouteCore uses Node's built-in SQLite). The packaged release already includes compiled frontend and editor-core JavaScript; no `npm install` step is required.
 
 Clone the authoritative editor engine with the repository:
 

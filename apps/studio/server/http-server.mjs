@@ -5,6 +5,7 @@ import { extname, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { availableExports, generateExport } from './exporters.mjs';
 import { RULES, setWaiver, validateProject } from './design-rules.mjs';
+import { listDirectory } from './file-browser.mjs';
 import { IMPORT_FORMATS, detectFormat, stageImport } from './importers.mjs';
 
 const publicDirectory = fileURLToPath(new URL('../public/', import.meta.url));
@@ -58,6 +59,14 @@ function jsonResponse(response, status, value) {
     'Cache-Control': 'no-store',
   });
   response.end(body);
+}
+
+/** A request from the studio's own page (or a tool with no Origin), not from another site's page. */
+function sameSite(request) {
+  if (request.headers['sec-fetch-site'] === 'cross-site') return false;
+  const origin = request.headers.origin;
+  if (!origin) return true;
+  try { return new URL(origin).host === request.headers.host; } catch { return false; }
 }
 
 function errorResponse(response, error, status = 400) {
@@ -125,6 +134,20 @@ async function handleApi(service, request, response, url) {
 
   if (method === 'GET' && path === '/api/health') {
     jsonResponse(response, 200, { ok: true, offline: true, projectOpen: Boolean(service.project) });
+    return true;
+  }
+  if (method === 'GET' && path === '/api/fs') {
+    // Folder listings for the Browse panels. Another site's page must not read the computer's folders.
+    if (!sameSite(request)) {
+      errorResponse(response, new Error('Folder listings are only for the studio itself.'), 403);
+      return true;
+    }
+    jsonResponse(response, 200, listDirectory({
+      path: url.searchParams.get('path') || '',
+      kind: url.searchParams.get('kind') === 'dir' ? 'dir' : 'file',
+      extensions: (url.searchParams.get('ext') || '').split(',').filter(Boolean),
+      hidden: url.searchParams.get('hidden') === '1',
+    }));
     return true;
   }
   if (method === 'GET' && path === '/api/bootstrap') {

@@ -54,6 +54,7 @@ import {
   textControl,
 } from './dom.js';
 import { ModalManager, toast, type ToastKind } from './modal.js';
+import { attachPathBrowser } from './path-browser.js';
 import { SpatialHarnessEditor, type SpatialSelection, type SpatialCableGroupInfo, type SpatialConnectorAnchor } from './spatial-editor.js';
 import type {
   BomItem,
@@ -1991,6 +1992,7 @@ class StudioApplication {
       subtitle: 'Local SQLite project file',
       body,
       confirmLabel: 'Create project',
+      onMount: ({ body: root }) => attachPathBrowser(root, '#new-project-path', { mode: 'save', extensions: [PROJECT_EXTENSION], start: this.workspace.path }),
       onConfirm: async ({ body: root }) => {
         const name = query<HTMLInputElement>('#new-project-name', root).value.trim();
         const path = query<HTMLInputElement>('#new-project-path', root).value.trim();
@@ -2026,6 +2028,7 @@ class StudioApplication {
       body,
       confirmLabel: 'Open project',
       onMount: ({ body: root }) => {
+        attachPathBrowser(root, '#open-project-path', { mode: 'file', extensions: [PROJECT_EXTENSION], start: this.workspace.path });
         root.querySelectorAll<HTMLButtonElement>('[data-recent-path]').forEach((button) => button.addEventListener('click', () => {
           query<HTMLInputElement>('#open-project-path', root).value = button.dataset.recentPath || '';
           root.querySelectorAll('.recent-project-row').forEach((row) => row.classList.remove('selected'));

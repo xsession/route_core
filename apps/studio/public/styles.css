@@ -494,3 +494,21 @@ body.resizing-dock * { cursor: col-resize !important; user-select: none !importa
 .history-current-marker { color: var(--success); font-size: 9px; font-weight: 600; }
 .history-checkout-summary { display: flex; justify-content: space-between; gap: 16px; margin-top: 12px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-1); }
 .history-checkout-summary span { color: var(--text-muted); }
+
+/* Browse button and inline folder list for path fields (path-browser.ts) */
+.path-browse-row { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.path-browse-row > input { flex: 1 1 auto; min-width: 0; }
+.path-browse-button { flex: none; white-space: nowrap; }
+.path-browser { margin-top: 6px; border: 1px solid var(--border); background: var(--bg-2, var(--bg-3)); display: flex; flex-direction: column; gap: 4px; padding: 6px; }
+.path-browser[hidden] { display: none; }
+.path-browser-bar { display: flex; gap: 4px; align-items: center; min-width: 0; }
+.path-browser-roots { width: auto; flex: none; }
+.path-browser-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+.path-browser-filter { flex: none; font-size: 10px; color: var(--text-dim); white-space: nowrap; }
+.path-browser-list { max-height: 220px; overflow: auto; display: flex; flex-direction: column; }
+.path-browser-entry { display: flex; justify-content: space-between; gap: 8px; text-align: left; background: none; border: 0; color: var(--text); padding: 3px 6px; cursor: pointer; }
+.path-browser-entry:hover { background: var(--bg-3); }
+.path-browser-entry.selected { background: var(--accent-soft, var(--bg-3)); color: var(--accent, var(--text)); }
+.path-browser-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.path-browser-size { color: var(--text-dim); font-size: 10px; flex: none; }
+.path-browser-error { color: var(--danger, #e5484d); font-size: 11px; }

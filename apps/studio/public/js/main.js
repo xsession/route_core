@@ -4,6 +4,7 @@ import { CanvasHost } from './canvas-host.js';
 import { buildCustomLibraryComponent, createFreeLabel, duplicateComponent, instantiateLibraryComponent, } from './component-factory.js';
 import { byId, checked, clamp, createId, debounce, escapeAttribute, escapeHtml, fieldRow, formatDate, formatNumber, isTextEntryTarget, query, queryOptional, selectControl, selected, textControl, } from './dom.js';
 import { ModalManager, toast } from './modal.js';
+import { attachPathBrowser } from './path-browser.js';
 import { SpatialHarnessEditor } from './spatial-editor.js';
 const APPLICATION_NAME = 'RouteCore Offline Studio';
 const PROJECT_EXTENSION = '.routecore';
@@ -2130,6 +2131,7 @@ class StudioApplication {
             subtitle: 'Local SQLite project file',
             body,
             confirmLabel: 'Create project',
+            onMount: ({ body: root }) => attachPathBrowser(root, '#new-project-path', { mode: 'save', extensions: [PROJECT_EXTENSION], start: this.workspace.path }),
             onConfirm: async ({ body: root }) => {
                 const name = query('#new-project-name', root).value.trim();
                 const path = query('#new-project-path', root).value.trim();
@@ -2167,6 +2169,7 @@ class StudioApplication {
             body,
             confirmLabel: 'Open project',
             onMount: ({ body: root }) => {
+                attachPathBrowser(root, '#open-project-path', { mode: 'file', extensions: [PROJECT_EXTENSION], start: this.workspace.path });
                 root.querySelectorAll('[data-recent-path]').forEach((button) => button.addEventListener('click', () => {
                     query('#open-project-path', root).value = button.dataset.recentPath || '';
                     root.querySelectorAll('.recent-project-row').forEach((row) => row.classList.remove('selected'));

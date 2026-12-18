@@ -28,6 +28,14 @@ Output below.
 **New** asks for a name, the file and a template. Choose *Blank project* to start empty (the other templates
 are a two-connector starter and the demonstration).
 
+**Open** lists the recent projects and takes a path. **Browse…** beside the path field (in **New** too) opens a
+folder list of the computer the studio runs on: **↑** goes up, **⌂** home, the drop-down lists the roots (the
+drive letters on Windows), and *only .routecore* hides other files. A click on a folder opens it, a click on a
+file puts its path into the field. The list comes from `GET /api/fs` of the studio's own server, which answers
+only requests from the studio's own page.
+
+![The Open dialog with its folder list](tutorial/images/11-open-browse.png)
+
 ## 2. A component of your own
 
 **Creator** opens the Component Creator. A component definition is reusable: it has a name, a designator

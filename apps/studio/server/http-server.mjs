@@ -7,6 +7,7 @@ import { availableExports, generateExport } from './exporters.mjs';
 import { RULES, setWaiver, validateProject } from './design-rules.mjs';
 import { listDirectory } from './file-browser.mjs';
 import { IMPORT_FORMATS, detectFormat, stageImport } from './importers.mjs';
+import { harnessBomLines } from './parts-store.mjs';
 
 const publicDirectory = fileURLToPath(new URL('../public/', import.meta.url));
 const maximumBodyBytes = 24 * 1024 * 1024;
@@ -392,6 +393,66 @@ async function handleApi(service, request, response, url) {
   const cableId = routeId(path, '/api/library/cables/');
   if (method === 'DELETE' && cableId) {
     jsonResponse(response, 200, { deleted: service.appDatabase.deleteCable(cableId) });
+    return true;
+  }
+  // The parts store and the BOM (parts-store.mjs): see docs/AUTOMATION.md, section "Parts and BOM".
+  const parts = () => service.appDatabase.parts;
+  if (method === 'GET' && path === '/api/parts') {
+    const p = Object.fromEntries(url.searchParams);
+    jsonResponse(response, 200, parts().searchParts({ q: p.q, kind: p.kind, family: p.family, mates: p.mates, pins: p.pins, source: p.source, limit: p.limit }));
+    return true;
+  }
+  if (method === 'PUT' && path === '/api/parts') {
+    const body = await readBody(request);
+    jsonResponse(response, 200, parts().saveParts(body.parts || body, body.source || 'user'));
+    return true;
+  }
+  const partId = routeId(path, '/api/parts/');
+  if (method === 'GET' && partId) {
+    const part = parts().getPart(partId, { detail: true });
+    if (!part) errorResponse(response, new Error(`No part ${partId}.`), 404);
+    else jsonResponse(response, 200, part);
+    return true;
+  }
+  if (method === 'DELETE' && partId) {
+    jsonResponse(response, 200, { deleted: parts().deletePart(partId) });
+    return true;
+  }
+  if (method === 'GET' && path === '/api/bom') {
+    jsonResponse(response, 200, parts().listAssemblies());
+    return true;
+  }
+  const bomCsv = routeId(path, '/api/bom/', '.csv');
+  if (method === 'GET' && bomCsv) {
+    const body = parts().bomCsv(bomCsv);
+    securityHeaders(response);
+    response.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="${bomCsv.replace(/[^\w.-]+/g, '_')}-bom.csv"`, 'Content-Length': Buffer.byteLength(body) });
+    response.end(body);
+    return true;
+  }
+  const bomHarness = routeId(path, '/api/bom/', '/harness');
+  if (method === 'POST' && bomHarness) {
+    // the open harness project's lines become the assembly's "harness" origin
+    const body = await readBody(request);
+    const editor = project().loadEditorDocument({});
+    const meta = project().getMeta();
+    const { lines, parts: extra } = harnessBomLines(editor.document, parts(), { project: service.project?.path || meta.name });
+    jsonResponse(response, 200, parts().setBom(bomHarness, 'harness', { title: body.title || '', lines, parts: extra }));
+    return true;
+  }
+  const bomName = routeId(path, '/api/bom/');
+  if (method === 'GET' && bomName) {
+    jsonResponse(response, 200, parts().getBom(bomName, { q: url.searchParams.get('q') || '' }));
+    return true;
+  }
+  if (method === 'PUT' && bomName) {
+    const body = await readBody(request);
+    jsonResponse(response, 200, parts().setBom(bomName, body.origin || 'user', body));
+    return true;
+  }
+  if (method === 'DELETE' && bomName) {
+    jsonResponse(response, 200, { deleted: parts().deleteAssembly(bomName) });
     return true;
   }
   if (method === 'GET' && path === '/api/settings') {

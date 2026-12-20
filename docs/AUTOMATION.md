@@ -149,7 +149,48 @@ free file access, opens no network connection and calls no model.
 { "mcpServers": { "routecore": { "command": "node", "args": ["/path/to/route_core/scripts/mcp-server.mjs"] } } }
 ```
 
-## 6. Still open against the specification
+## 6. Parts store and BOM
+
+`apps/studio/server/catalogue.mjs`, `parts-store.mjs`; tables `part`, `bom_assembly` and `bom_line` of the
+application database (`database/application.sql`).
+
+**The catalogue** is written for RouteCore from the manufacturers' published numbering schemes (no distributor or
+datasheet data copied): JST PH, XH, SH, GH, VH; Molex PicoBlade, KK 254, Micro-Fit 3.0 (single and dual row),
+Mini-Fit Jr.; TE Deutsch DT; Phoenix Contact MSTB 2,5 5.08; Würth WR-PHD 2.54 headers; their crimp contacts,
+Phoenix ferrules, UL1007/UL1015 hook-up wire, Belden 9841 and 3105A, 3M 3365 flat cable. Each connector has its
+family, pins, rows, pitch, gender, mount, rating, the MPNs it mates with, its crimp contacts (with the AWG range they
+take), accessories (DT wedgelocks) and a datasheet link. `checked` says how sure a number is: `listed` (a single
+number as the maker lists it), `scheme` (built from the family's scheme: check it before ordering), `generic`. At
+every start the catalogue's rows follow the version in the code, and its connectors and cables are in the placeable
+library (`CAT-<MPN>` components, the catalogue cables).
+
+**The store** also takes parts from other tools (`source`), and each part has links back to them.
+
+**A BOM** belongs to an assembly (a name; the embeddyn Lab uses its project's) and is made of lines `(origin, ref,
+part, quantity, unit, links)`. An origin's lines are replaced as a whole when it sends them again, so the lines of
+several tools live side by side. `POST /api/bom/NAME/harness` makes the origin `harness` from the open project: a
+line per component with a part number (`metadata.bom: false` leaves one out), the crimp contacts of its wired pins,
+its accessories, and the wire by length per wire part (`metadata.lengthMm`, else the routed length), in metres.
+The grouped view adds up one row per part.
+
+| Endpoint | Does |
+|---|---|
+| `GET /api/parts?q&kind&family&mates&pins&source&limit` | search; every word must match (a number matches pins, AWG or cores) |
+| `GET /api/parts/{id or MPN}` | a part with `mateParts`, `contactParts` and `usedIn` |
+| `PUT /api/parts` | add or change parts (`{parts, source}`) |
+| `GET /api/bom` | the assemblies |
+| `GET /api/bom/{name}[?q]` | `lines` and grouped `rows` |
+| `PUT /api/bom/{name}` | `{origin, title, links, lines: [{ref, partId | mpn | part, quantity, unit, links}]}` |
+| `POST /api/bom/{name}/harness` | the open harness project's lines |
+| `GET /api/bom/{name}.csv` | the grouped BOM as CSV (cells that start like a formula are quoted) |
+
+The netlist importer takes a component's `manufacturer`, `mpn`, `description`, `contact`, `bom` and `links`, and a
+wire's `part`, `length_mm`, `gauge_awg` and `links` (`scripts/import-netlist.mjs`). In the studio a component with
+a part number shows its record (mates, contacts, datasheet, use), and `metadata.links` appear as buttons: framed,
+the studio posts `{type: "routecore:link", link}` to its parent; alone, it opens the link's `href`. A host selects
+with `?select=component:ID` or `postMessage({type: "embeddyn:select", select: "wire:W3"})`.
+
+## 7. Still open against the specification
 
 - **Section 15:** PNG and multi-page drawing PDF; BOM, cut list and wire list as PDF; splice, bundle and covering
   schedules and the ICD workbook (the model has no splices, bundles or coverings as entities yet); label printer

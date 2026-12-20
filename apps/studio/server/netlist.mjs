@@ -12,6 +12,32 @@ const PALETTE = ['#2563eb', '#dc2626', '#16a34a', '#f97316', '#7c3aed', '#0891b2
 
 const text = (value, fallback = '') => (value === undefined || value === null ? fallback : String(value));
 
+const links = (value) => (Array.isArray(value) ? value.filter((l) => l && typeof l === 'object' && typeof l.label === 'string').slice(0, 12) : []);
+
+/** What a netlist component carries beyond its drawing: links back to its source, the catalogue part, BOM choices. */
+function componentMetadata(item) {
+  const meta = {};
+  if (links(item.links).length) meta.links = links(item.links);
+  if (item.bom === false) meta.bom = false;               // listed in the BOM of its own origin (a board, a module)
+  if (item.contact) meta.contact = text(item.contact);    // the crimp contact chosen for its pins
+  if (item.source && typeof item.source === 'object') meta.source = item.source;
+  return Object.keys(meta).length ? meta : null;
+}
+
+/** A netlist wire's part (mpn, manufacturer or partId of the parts store), its cut length and links. */
+function wireMetadata(item) {
+  const meta = {};
+  const part = item.part && typeof item.part === 'object' ? item.part : {};
+  if (part.partId) meta.partId = text(part.partId);
+  if (part.mpn) meta.mpn = text(part.mpn);
+  if (part.manufacturer) meta.manufacturer = text(part.manufacturer);
+  if (part.description) meta.description = text(part.description);
+  if (Number(item.length_mm) > 0) meta.lengthMm = Number(item.length_mm);
+  if (item.gauge_awg) meta.gaugeAwg = Number(item.gauge_awg);
+  if (links(item.links).length) meta.links = links(item.links);
+  return Object.keys(meta).length ? meta : null;
+}
+
 /** Put the netlist's components and wires into an editor document (changed in place). Returns what was skipped. */
 export function applyNetlist(document, netlist) {
   const warnings = [];
@@ -44,7 +70,9 @@ export function applyNetlist(document, netlist) {
     const x = Number.isFinite(Number(item.x)) && item.x !== null && item.x !== undefined ? Number(item.x) : 120 + (index % 4) * 320;
     const y = Number.isFinite(Number(item.y)) && item.y !== null && item.y !== undefined ? Number(item.y) : 100 + Math.floor(index / 4) * 260;
     const builder = new ComponentBuilder(id, text(item.designator, id), kind).at(x, y)
-      .withLabels({ title: text(item.title, text(item.designator, id)), subtitle: text(item.subtitle) });
+      .withLabels({ title: text(item.title, text(item.designator, id)), subtitle: text(item.subtitle),
+        ...(item.manufacturer ? { manufacturer: text(item.manufacturer) } : {}), ...(item.mpn ? { partNumber: text(item.mpn) } : {}),
+        ...(item.description ? { description: text(item.description) } : {}) });
     const list = Array.isArray(item.pins) ? item.pins : [];
     for (const side of SIDES) {
       if (list.some((pin) => (SIDES.has(pin.side) ? pin.side : 'east') === side)) {
@@ -65,6 +93,8 @@ export function applyNetlist(document, netlist) {
       pins.set(portId, { componentId: id, portId });
     }
     const component = builder.build();
+    const metadata = componentMetadata(item);
+    if (metadata) component.metadata = { ...(component.metadata || {}), ...metadata };
     document.components[component.id] = component;
     document.componentOrder.push(component.id);
   });
@@ -94,6 +124,7 @@ export function applyNetlist(document, netlist) {
       routing: { ...document.settings.defaultRouting, pattern: 'orthogonal', constraints: [] },
       style: { ...structuredClone(DEFAULT_WIRE_STYLE), pattern: { kind: 'solid', color: colour }, zIndex: document.wireOrder.length },
       locked: false, hidden: false,
+      ...(wireMetadata(item) ? { metadata: wireMetadata(item) } : {}),
     };
     document.wireOrder.push(id);
   });

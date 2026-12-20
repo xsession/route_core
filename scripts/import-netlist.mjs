@@ -13,6 +13,10 @@
 //                                   "class": "power-input" } ] } ],
 //     "wires": [ { "id": "W1", "from": { "component": "A1", "pin": "1" }, "to": { "component": "J1", "pin": "3" },
 //                  "label": "VBAT", "color": "#dc2626" } ] }
+// Optional, for parts and links: a component's "manufacturer", "mpn", "description", "contact" (crimp contact MPN),
+// "bom": false (listed in its own origin's BOM), "links": [{ "label", "app", ... }]; a wire's "part": { "mpn",
+// "manufacturer" | "partId" }, "length_mm", "gauge_awg", "links". The BOM of the harness (POST /api/bom/NAME/harness)
+// reads them.
 // kind: connector, device, passive, terminal-point, ... (device when absent). side: west, east, north, south.
 // class: an electrical class of the editor (unknown when absent). Positions are in layout units; components
 // without one are placed on a grid.

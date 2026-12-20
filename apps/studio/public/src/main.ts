@@ -293,6 +293,8 @@ class StudioApplication {
       this.bindStaticUi();
       this.renderAll();
       if (!Number(this.workspace.workspace.viewportState.zoom)) requestAnimationFrame(() => this.host.fit());
+      const wanted = new URLSearchParams(window.location.search).get('select');   // ?select=component:J1 (a host's link)
+      if (wanted) requestAnimationFrame(() => this.selectFromLink(wanted));
       this.exports = await this.api.get<ExportDefinition[]>('/api/exports');
       this.log('success', `Opened ${this.workspace.meta.name} from ${this.workspace.path}`);
       this.setStatus('Ready. All project data is stored locally.', 'success');
@@ -303,6 +305,9 @@ class StudioApplication {
   }
 
   private resolveTheme(value: unknown): 'dark' | 'light' {
+    // a host that frames the studio (the embeddyn Lab) gives its own theme: it wins over the saved one
+    const given = new URLSearchParams(window.location.search).get('theme');
+    if (given === 'dark' || given === 'light') return given;
     const local = readLocalSetting('theme');
     if (local === 'dark' || local === 'light') return local;
     if (value === 'dark' || value === 'light') return value;
@@ -356,6 +361,15 @@ class StudioApplication {
     byId('zoom-readout').addEventListener('click', () => this.host.resetZoom());
     byId('fit-view').addEventListener('click', () => this.spatialMode ? this.spatialEditor?.fit() : this.host.fit());
     byId('toggle-theme').addEventListener('click', () => void this.toggleTheme());
+    window.addEventListener('message', (event: MessageEvent) => {        // the host changed its theme
+      const data = event.data as { type?: string; theme?: string } | null;
+      if (event.source === window.parent && data?.type === 'embeddyn:theme' && (data.theme === 'dark' || data.theme === 'light')) {
+        this.theme = data.theme;
+        this.applyTheme();
+      }
+      const select = (event.data as { type?: string; select?: unknown } | null);
+      if (event.source === window.parent && select?.type === 'embeddyn:select' && typeof select.select === 'string') this.selectFromLink(select.select);
+    });
     byId('toggle-grid').addEventListener('click', () => {
       const value = this.host.toggleGrid();
       byId('toggle-grid').classList.toggle('active', value);
@@ -783,6 +797,8 @@ class StudioApplication {
           ${fieldRow('Part number', textControl('component-part-number', component.labels.partNumber || ''))}
           ${fieldRow('Description', `<textarea id="component-description" class="form-textarea">${escapeHtml(component.labels.description || '')}</textarea>`, { stacked: true })}
         </div></section>
+        ${this.linksSection(component.metadata)}
+        ${component.labels.partNumber ? `<section class="panel-section" id="part-section"><div class="panel-section-header">Part</div><div class="panel-section-body" id="part-body"><div class="hint">Looking up ${escapeHtml(component.labels.partNumber)}…</div></div></section>` : ''}
         <section class="panel-section"><div class="panel-section-header">Transform</div><div class="panel-section-body form-grid">
           <div class="inline-fields">${fieldRow('X', textControl('component-x', component.position.x, { type: 'number', step: 1 }))}${fieldRow('Y', textControl('component-y', component.position.y, { type: 'number', step: 1 }))}</div>
           ${fieldRow('Rotation', selectControl('component-rotation', String(component.rotation), ['0', '90', '180', '270']))}
@@ -794,6 +810,7 @@ class StudioApplication {
           <table class="data-table pin-list"><thead><tr><th>Pin</th><th>Function</th><th>Side</th></tr></thead><tbody>${component.ports.map((port) => `<tr data-action="select-port" data-port-id="${escapeAttribute(port.id)}"><td>${escapeHtml(port.label)}</td><td>${escapeHtml(port.function || '—')}</td><td>${escapeHtml(port.side)}</td></tr>`).join('')}</tbody></table>
           <div class="button-row"><button class="secondary-button" data-action="component-add-pin">Add pin</button><button class="secondary-button" data-action="component-edit-definition">Edit pin matrix</button></div>
         </div></section>`;
+      if (component.labels.partNumber) void this.fillPartSection(component.labels.partNumber);
     } else if (this.activeRightTab === 'style') {
       const style = component.style || {};
       root.innerHTML = `
@@ -870,6 +887,8 @@ class StudioApplication {
           ${fieldRow('Locked', `<input id="wire-locked" class="form-control" type="checkbox"${checked(wire.locked)} />`)}
           ${fieldRow('Hidden', `<input id="wire-hidden" class="form-control" type="checkbox"${checked(wire.hidden)} />`)}
         </div></section>
+        ${this.wirePartSection(wire.metadata)}
+        ${this.linksSection(wire.metadata)}
         <section class="panel-section"><div class="panel-section-header">Route</div><div class="panel-section-body form-grid">
           ${fieldRow('Pattern', selectControl('wire-route-pattern', wire.routing.pattern, ROUTE_PATTERNS))}
           ${fieldRow('Length', `<div class="readout">${formatNumber(wire.route?.length || 0)} logical units</div>`)}
@@ -954,6 +973,81 @@ class StudioApplication {
           <div class="button-row"><button class="primary-button" data-action="label-reset">Run placement solver</button></div>
         </div></section>`;
     }
+  }
+
+  /** Select what a host's link names: "component:J1", "wire:W3" or a bare component id; then show it. */
+  private selectFromLink(value: string): void {
+    const [kind, ...rest] = value.includes(':') && /^(component|wire)$/.test(value.split(':')[0]) ? value.split(':') : ['component', value];
+    const id = rest.join(':');
+    const document = this.host.engine.document as EditorDocument;
+    const found = kind === 'wire' ? document.wires[id] : document.components[id]
+      || Object.values(document.components).find((component) => component.designator === id);
+    if (!found) {
+      this.setStatus(`Nothing called ${id} in this project.`, 'warning');
+      return;
+    }
+    this.host.select([{ kind: kind === 'wire' ? 'wire' : 'component', id: found.id }]);
+    this.host.centerOnSelection();
+  }
+
+  /** Links back to where an entity comes from (the embeddyn Lab sets them): metadata.links. */
+  private linksSection(metadata: Record<string, unknown> | undefined): string {
+    const links = Array.isArray(metadata?.links) ? (metadata!.links as Array<Record<string, unknown>>) : [];
+    if (!links.length) return '';
+    return `<section class="panel-section"><div class="panel-section-header">Links <span class="count">${links.length}</span></div><div class="panel-section-body"><div class="button-row">${links.map((link, index) => `<button class="secondary-button" data-action="open-link" data-link-index="${index}" title="${escapeAttribute(String(link.title || link.href || ''))}">${escapeHtml(String(link.label || 'Open'))}</button>`).join('')}</div></div></section>`;
+  }
+
+  private wirePartSection(metadata: Record<string, unknown> | undefined): string {
+    if (!metadata || (!metadata.mpn && !metadata.lengthMm)) return '';
+    return `<section class="panel-section"><div class="panel-section-header">Part</div><div class="panel-section-body form-grid">
+      ${fieldRow('Wire', `<div class="readout">${escapeHtml([metadata.manufacturer, metadata.mpn].filter(Boolean).join(' ') || '—')}</div>`)}
+      ${metadata.description ? fieldRow('Description', `<div class="readout">${escapeHtml(String(metadata.description))}</div>`) : ''}
+      ${metadata.gaugeAwg ? fieldRow('Gauge', `<div class="readout">${escapeHtml(String(metadata.gaugeAwg))} AWG</div>`) : ''}
+      ${metadata.lengthMm ? fieldRow('Cut length', `<div class="readout">${formatNumber(Number(metadata.lengthMm))} mm</div>`) : ''}
+    </div></section>`;
+  }
+
+  /** The parts store's record of a component's part number: family, mating parts, crimp contacts, datasheet, use. */
+  private async fillPartSection(mpn: string): Promise<void> {
+    type Part = { mpn: string; manufacturer: string; name: string; description: string; kind: string; datasheet: string; checked: string;
+      specs: Record<string, unknown>; mateParts?: Part[]; contactParts?: Part[]; usedIn?: Array<{ assembly: string; ref: string }> };
+    let part: Part | null = null;
+    try { part = await this.api.get<Part>(`/api/parts/${encodeURIComponent(mpn)}`); } catch { part = null; }
+    const body = document.getElementById('part-body');
+    if (!body) return;
+    if (!part) {
+      body.innerHTML = `<div class="hint">${escapeHtml(mpn)} is not in the parts store. Pick a catalogue part from the Library, or add it with PUT /api/parts.</div>`;
+      return;
+    }
+    const specs = part.specs || {};
+    const rows: Array<[string, string]> = [
+      ['Part', `${part.manufacturer} ${part.mpn}`],
+      ['Family', String(specs.family || '')],
+      ['Pins', specs.pins ? `${specs.pins}${specs.rows === 2 ? ' (2 rows)' : ''}` : ''],
+      ['Pitch', specs.pitchMm ? `${specs.pitchMm} mm` : ''],
+      ['Gender', String(specs.gender || '')],
+      ['Mount', String(specs.mountStyle || specs.mount || '')],
+      ['Wire', specs.awgMin ? `AWG ${specs.awgMin}–${specs.awgMax}` : ''],
+      ['Rating', specs.ratedCurrentA ? `${specs.ratedCurrentA} A, ${specs.ratedVoltageV} V` : ''],
+    ];
+    const chips = (list: Part[] | undefined) => (list || []).map((p) => `<code title="${escapeAttribute(p.description)}">${escapeHtml(p.mpn)}</code>`).join(' ');
+    body.innerHTML = `<table class="data-table"><tbody>${rows.filter(([, v]) => v).map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(v)}</td></tr>`).join('')}
+      ${part.mateParts?.length ? `<tr><td>Mates with</td><td>${chips(part.mateParts)}</td></tr>` : ''}
+      ${part.contactParts?.length ? `<tr><td>Contacts</td><td>${chips(part.contactParts)}</td></tr>` : ''}
+      ${part.usedIn?.length ? `<tr><td>Used in</td><td>${escapeHtml([...new Set(part.usedIn.map((u) => u.assembly))].join(', '))}</td></tr>` : ''}
+      </tbody></table>
+      ${part.datasheet ? `<div class="button-row"><a class="secondary-button" href="${escapeAttribute(part.datasheet)}" target="_blank" rel="noopener noreferrer">Datasheet</a></div>` : ''}
+      ${part.checked === 'scheme' ? '<div class="hint">Number built from the maker\'s scheme: check it in the datasheet before ordering.</div>' : ''}`;
+  }
+
+  /** A link from metadata.links: a framing host (the embeddyn Lab) opens it in place; alone, its href opens a tab. */
+  private openLink(link: Record<string, unknown>): void {
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'routecore:link', link }, '*');
+      return;
+    }
+    if (typeof link.href === 'string' && /^https?:/.test(link.href)) window.open(link.href, '_blank', 'noopener');
+    else this.setStatus('This link opens from the embeddyn Lab (the Harness workspace).', 'warning');
   }
 
   private inspectorHeader(icon: string, name: string, meta: string): string {
@@ -1424,6 +1518,14 @@ class StudioApplication {
             component.layout.autoWidth = true;
             component.layout.autoHeight = true;
           });
+          break;
+        }
+        case 'open-link': {
+          const index = Number(target.closest<HTMLElement>('[data-link-index]')?.dataset.linkIndex);
+          const doc = this.host.engine.document as EditorDocument;
+          const entity = primary?.kind === 'component' ? doc.components[primary.id] : primary?.kind === 'wire' ? doc.wires[primary.id] : undefined;
+          const links = entity?.metadata?.links;
+          if (Array.isArray(links) && links[index]) this.openLink(links[index] as Record<string, unknown>);
           break;
         }
         case 'select-port': {

@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultCableLibrary, defaultComponentLibrary } from './sample-data.mjs';
+import { catalogueCables, catalogueComponents } from './catalogue.mjs';
+import { PartsStore } from './parts-store.mjs';
 import { appHome, nowIso, sha256 } from './util.mjs';
 
 export class AppDatabase {
@@ -11,6 +13,9 @@ export class AppDatabase {
     const schemaPath = new URL('../../../database/application.sql', import.meta.url);
     this.database.exec(readFileSync(schemaPath, 'utf8'));
     this.seedDefaults();
+    this.parts = new PartsStore(this.database);
+    this.parts.seedCatalogue();
+    this.seedCatalogueLibrary();
   }
 
   close() {
@@ -60,6 +65,24 @@ export class AppDatabase {
         now,
         now,
       );
+    }
+  }
+
+  /** The catalogue's connectors and cables in the placeable library: they follow the catalogue of this version. */
+  seedCatalogueLibrary() {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const hashOf = (table, id) => this.database.prepare(`SELECT content_hash FROM ${table} WHERE id = ?`).get(id)?.content_hash;
+      for (const item of catalogueComponents()) {
+        if (hashOf('library_component', item.id) !== sha256(JSON.stringify(item.component))) this.saveComponent(item, { quiet: true });
+      }
+      for (const item of catalogueCables()) {
+        if (hashOf('library_cable', item.id) !== sha256(JSON.stringify(item.definition))) this.saveCable(item, { quiet: true });
+      }
+      this.database.exec('COMMIT');
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
     }
   }
 
@@ -142,7 +165,7 @@ export class AppDatabase {
     }));
   }
 
-  saveComponent(item) {
+  saveComponent(item, { quiet = false } = {}) {
     const now = nowIso();
     const json = JSON.stringify(item.component);
     this.database.prepare(`
@@ -171,7 +194,7 @@ export class AppDatabase {
       now,
       now,
     );
-    return this.listComponents().find((entry) => entry.id === item.id);
+    return quiet ? null : this.listComponents().find((entry) => entry.id === item.id);
   }
 
   deleteComponent(id) {
@@ -198,7 +221,7 @@ export class AppDatabase {
     }));
   }
 
-  saveCable(item) {
+  saveCable(item, { quiet = false } = {}) {
     const now = nowIso();
     const json = JSON.stringify(item.definition);
     this.database.prepare(`
@@ -225,7 +248,7 @@ export class AppDatabase {
       now,
       now,
     );
-    return this.listCables().find((entry) => entry.id === item.id);
+    return quiet ? null : this.listCables().find((entry) => entry.id === item.id);
   }
 
   deleteCable(id) {

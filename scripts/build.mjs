@@ -71,9 +71,13 @@ for (const file of runtimeFiles) {
   const text = readFileSync(file, 'utf8');
   for (const match of text.matchAll(/https?:\/\/[^\s"'`<>]+/g)) {
     const value = match[0];
-    // XML namespace names are identifiers, never fetched: SVG, and SpreadsheetML in the workbook writer.
+    // XML namespace names are identifiers, never fetched: SVG, SpreadsheetML in the workbook writer, and the VEC
+    // (prostep ECAD-IF) schema with its XMLSchema-instance in the VEC exporter.
     if (value.startsWith('http://www.w3.org/2000/svg') || value.startsWith('http://schemas.openxmlformats.org/')
+      || value.startsWith('http://www.w3.org/2001/XMLSchema-instance') || value.startsWith('http://www.prostep.org/ecad-if/')
       || value.startsWith('http://127.0.0.1') || value.startsWith('http://${')) continue;
+    // A part's datasheet link is shown for the user to open; the app never loads it.
+    if (/\bdatasheet:\s*['"]$/.test(text.slice(Math.max(0, match.index - 20), match.index))) continue;
     remoteReferences.push(`${file.slice(root.length + 1)}: ${value}`);
   }
 }

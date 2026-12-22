@@ -13,18 +13,18 @@ function normalizedPrefix(component) {
         default: return 'X';
     }
 }
-function nextDesignator(component, document) {
+function nextDesignator(component, document, elsewhere = []) {
     const prefix = normalizedPrefix(component);
-    const used = new Set(document.componentOrder.map((id) => document.components[id]?.designator).filter(Boolean));
+    const used = new Set([...elsewhere, ...document.componentOrder.map((id) => document.components[id]?.designator).filter(Boolean)]);
     let number = 1;
     while (used.has(`${prefix}${number}`))
         number += 1;
     return `${prefix}${number}`;
 }
-export function instantiateLibraryComponent(definition, point, document) {
+export function instantiateLibraryComponent(definition, point, document, elsewhere = []) {
     const component = structuredClone(definition.component);
     const instanceId = createId('component');
-    const designator = nextDesignator(component, document);
+    const designator = nextDesignator(component, document, elsewhere);
     const bankMap = new Map();
     const portMap = new Map();
     component.id = instanceId;
@@ -63,13 +63,13 @@ export function instantiateLibraryComponent(definition, point, document) {
     }
     return component;
 }
-export function duplicateComponent(source, document, offset = { x: 40, y: 40 }) {
+export function duplicateComponent(source, document, offset = { x: 40, y: 40 }, elsewhere = []) {
     const component = structuredClone(source);
     const instanceId = createId('component');
     const bankMap = new Map();
     const portMap = new Map();
     component.id = instanceId;
-    component.designator = nextDesignator(source, document);
+    component.designator = nextDesignator(source, document, elsewhere);
     component.labels.title = component.designator;
     component.position = { x: source.position.x + offset.x, y: source.position.y + offset.y };
     component.pinBanks = component.pinBanks.map((bank, index) => {

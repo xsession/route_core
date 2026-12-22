@@ -105,7 +105,7 @@ test('loopback HTTP application serves secure offline APIs and assets', async ()
     assert.equal((await settings.json()).theme, 'light');
 
     const exports = await (await fetch(`${base}/api/exports`)).json();
-    assert.equal(exports.length, 21);
+    assert.equal(exports.length, 35);
     const svg = await fetch(`${base}/api/export/svg`);
     assert.equal(svg.status, 200);
     assert.match(svg.headers.get('content-type') || '', /image\/svg\+xml/);
@@ -210,6 +210,28 @@ test('loopback asset endpoints store and serve embedded product models', async (
 
     const missing = await fetch(`${base}/api/project/assets/asset-missing`);
     assert.notEqual(missing.status, 200);
+  } finally {
+    await new Promise((resolve) => running.server.close(resolve));
+    service.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an updated studio is never run from an old copy in the browser', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'routecore-cache-test-'));
+  const service = new ProjectService({ home });
+  service.createProject({ path: join(home, 'project.routecore'), name: 'Cache Test', template: 'blank' });
+  const running = await createStudioServer(service, { host: '127.0.0.1', port: 0 });
+  try {
+    const url = `http://${running.host}:${running.port}/js/canvas-host.js`;
+    const first = await fetch(url);
+    assert.equal(first.headers.get('cache-control'), 'no-cache');
+    const etag = first.headers.get('etag');
+    assert.ok(etag && (await first.text()).length);
+    const again = await fetch(url, { headers: { 'If-None-Match': etag }, cache: 'no-store' });
+    assert.equal(again.status, 304);
+    assert.equal(await again.text(), '');
+    assert.equal((await fetch(url, { headers: { 'If-None-Match': '"old"' }, cache: 'no-store' })).status, 200);
   } finally {
     await new Promise((resolve) => running.server.close(resolve));
     service.close();

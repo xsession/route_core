@@ -26,7 +26,8 @@ import {
   type WireEdge,
   type WireEndpoint,
 } from '../vendor/editor-core/index.js';
-import { StudioApi } from './api.js';
+import { ApiError, StudioApi } from './api.js';
+import { CABLING_DEFAULTS, bundleOf, cablingConfig, computeCabling, parseSize, sizeText, suggestSize, type CablingConfig, type ConductorResult } from './cabling.js';
 import { CanvasHost } from './canvas-host.js';
 import {
   buildCustomLibraryComponent,
@@ -54,7 +55,14 @@ import {
   textControl,
 } from './dom.js';
 import { ModalManager, toast, type ToastKind } from './modal.js';
+import { emptyProposal, importDialog, type Proposal } from './part-import.js';
+import { ConnectorHalves, modelUrl, partDialog, partPicture, partTable, watchPictures, wireDialog, type LibraryPart } from './part-library.js';
 import { attachPathBrowser } from './path-browser.js';
+import { isPlantSheet } from './plant.js';
+import { PlantView } from './plant-view.js';
+import { WorkbenchView } from './workbench-view.js';
+import { installSelects } from './select-list.js';
+import { benchCables, type CableDefinition, type WorkbenchDocument } from './workbench.js';
 import { SpatialHarnessEditor, type SpatialSelection, type SpatialCableGroupInfo, type SpatialConnectorAnchor } from './spatial-editor.js';
 import type {
   BomItem,
@@ -226,9 +234,15 @@ interface ImportPreview {
 }
 interface ImportResult { path: string; components: number; wires: number; warnings: string[] }
 
+installSelects();
+
 class StudioApplication {
   private readonly api = new StudioApi();
   private readonly modal = new ModalManager();
+  private readonly halves = new ConnectorHalves({ get: <T>(path: string) => this.api.get<T>(path) });
+  private smallParts: LibraryPart[] | null = null;
+  private libraryKind = 'all';
+  private libraryFamily = '';
   private bootstrap!: BootstrapPayload;
   private workspace!: WorkspacePayload;
   private components: LibraryComponent[] = [];
@@ -237,7 +251,21 @@ class StudioApplication {
   private activeLeftTab = 'explorer';
   private activeRightTab = 'properties';
   private activeBottomTab = 'problems';
+  private readonly plant = new PlantView({
+    api: this.api, modal: this.modal,
+    engine: () => this.host.engine, workspace: () => this.workspace, cables: () => this.cables,
+    save: () => this.saveNow(true),
+    adopt: (workspace, message) => this.adoptWorkspace(workspace, message),
+    open: (page) => this.switchView(page.modelId, page.id, page.viewKind),
+    select: (items) => this.host.select(items), center: () => this.host.centerOnSelection(), middle: () => this.host.middle(),
+    notes: (notes) => this.host.setNotes(notes),
+    status: (message, kind) => this.setStatus(message, kind),
+    download: (format) => this.downloadExport(format),
+    changed: () => this.plantChanged(),
+  });
   private designRuleFindings: DesignRuleFinding[] = [];
+  private cabling: CablingConfig = { ...CABLING_DEFAULTS };
+  private saveConflict = false;
   private bottomOpen = true;
   private theme: 'dark' | 'light' = 'dark';
   private libraryQuery = '';
@@ -253,7 +281,10 @@ class StudioApplication {
   private menuOpen: string | null = null;
   private splitDrag: { side: 'left' | 'right'; startX: number; startWidth: number } | null = null;
   private spatialEditor?: SpatialHarnessEditor;
+  /** A 3D view is shown instead of the drawing: the product fit, or the bench. */
   private spatialMode = false;
+  private benchMode = false;
+  private benchView?: WorkbenchView;
   private spatialSelection: SpatialSelection = { cableId: null, pointIndex: null };
   private readonly queueSave = debounce(() => void this.saveNow(), 420);
 
@@ -282,6 +313,7 @@ class StudioApplication {
           onStatus: (message, kind) => this.setStatus(message, kind),
           onViewportChanged: (viewport) => this.onViewportChanged(viewport),
           onCoordinates: () => undefined,
+          onNote: (id, index) => { const to = this.plant.partners(id)[index]; if (to) void this.plant.goTo(to); },
           onContextMenu: (screen, world, hit) => this.openContextMenu(screen, world, hit),
           onPlaceRequested: (point) => this.placePendingComponent(point),
           onLabelRequested: (point) => this.placeLabel(point),
@@ -292,9 +324,11 @@ class StudioApplication {
       this.currentViewport = this.host.viewport as ViewportState;
       this.bindStaticUi();
       this.renderAll();
+      void this.plant.refresh();
       if (!Number(this.workspace.workspace.viewportState.zoom)) requestAnimationFrame(() => this.host.fit());
       const wanted = new URLSearchParams(window.location.search).get('select');   // ?select=component:J1 (a host's link)
       if (wanted) requestAnimationFrame(() => this.selectFromLink(wanted));
+      await this.loadCabling();
       this.exports = await this.api.get<ExportDefinition[]>('/api/exports');
       this.log('success', `Opened ${this.workspace.meta.name} from ${this.workspace.path}`);
       this.setStatus('Ready. All project data is stored locally.', 'success');
@@ -331,9 +365,8 @@ class StudioApplication {
 
   private bindStaticUi(): void {
     const spatialHost = byId('spatial-host');
-    for (const eventName of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel', 'dblclick']) {
-      spatialHost.addEventListener(eventName, (event) => event.stopPropagation());
-    }
+    // Moves and releases must reach the page: the 3D views' camera listens for them there. The drawing below ignores all input meanwhile.
+    for (const host of [byId('bench-host'), spatialHost]) for (const eventName of ['wheel', 'dblclick']) host.addEventListener(eventName, (event) => event.stopPropagation());
     spatialHost.addEventListener('contextmenu', (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -359,7 +392,7 @@ class StudioApplication {
     byId('zoom-out').addEventListener('click', () => this.host.zoomAtCenter(1 / 1.2));
     byId('zoom-in').addEventListener('click', () => this.host.zoomAtCenter(1.2));
     byId('zoom-readout').addEventListener('click', () => this.host.resetZoom());
-    byId('fit-view').addEventListener('click', () => this.spatialMode ? this.spatialEditor?.fit() : this.host.fit());
+    byId('fit-view').addEventListener('click', () => this.benchMode ? this.benchView?.fit() : this.spatialMode ? this.spatialEditor?.fit() : this.host.fit());
     byId('toggle-theme').addEventListener('click', () => void this.toggleTheme());
     window.addEventListener('message', (event: MessageEvent) => {        // the host changed its theme
       const data = event.data as { type?: string; theme?: string } | null;
@@ -419,11 +452,20 @@ class StudioApplication {
     byId('view-tabs').addEventListener('click', (event) => {
       const spatial = (event.target as Element).closest<HTMLButtonElement>('[data-spatial-view]');
       if (spatial) {
-        void this.openSpatialView();
+        void (spatial.dataset.spatialView === 'bench' ? this.openBench() : this.openSpatialView());
         return;
       }
       const button = (event.target as Element).closest<HTMLButtonElement>('[data-page-id]');
       if (button) void this.switchView(button.dataset.modelId!, button.dataset.pageId!, button.dataset.viewKind!);
+      if ((event.target as Element).closest('[data-sheet-add]')) void this.plant.newSheet();
+    });
+    byId('view-tabs').addEventListener('wheel', (event) => { byId('view-tabs').scrollLeft += event.deltaY || event.deltaX; event.preventDefault(); }, { passive: false });
+    byId('view-tabs').addEventListener('contextmenu', (event) => {
+      const id = (event.target as Element).closest<HTMLButtonElement>('[data-page-id]')?.dataset.pageId;
+      const page = this.workspace.pages.find((item) => item.id === id);
+      if (!page) return;
+      event.preventDefault();
+      this.showContextMenu(event.clientX, event.clientY, this.plant.tabMenu(page));
     });
     byId('left-content').addEventListener('click', (event) => this.handleLeftPanelClick(event));
     byId('left-content').addEventListener('input', (event) => {
@@ -433,18 +475,46 @@ class StudioApplication {
         this.renderLibraryResults();
       }
     });
+    byId('left-content').addEventListener('change', (event) => {
+      const select = event.target as HTMLSelectElement;
+      if (select.id === 'library-file') { const input = event.target as HTMLInputElement, file = input.files?.[0]; input.value = ''; if (file) void this.readDocument(file); return; }
+      if (select.id === 'library-kind') this.libraryKind = select.value;
+      else if (select.id === 'library-family') this.libraryFamily = select.value;
+      else return;
+      this.renderLibraryResults();
+    });
+    watchPictures(byId('left-content'));
+    watchPictures(byId('right-content'));
+    byId('right-content').addEventListener('click', (event) => { const part = (event.target as Element).closest<HTMLElement>('[data-open-part]'); if (part) void this.openPart(part.dataset.openPart!); });
     byId('right-content').addEventListener('change', (event) => this.handleInspectorChange(event));
+    byId('right-content').addEventListener('click', (event) => {
+      const go = (event.target as Element).closest<HTMLElement>('[data-plant-go]')?.dataset.plantGo;
+      const target = go === undefined ? undefined : this.plant.partners(this.host.engine.selection.primary?.id || '')[Number(go)];
+      if (target) void this.plant.goTo(target);
+    });
     byId('right-content').addEventListener('click', (event) => void this.handleInspectorClick(event));
     byId('bottom-content').addEventListener('click', (event) => void this.handleBottomClick(event));
+    byId('bottom-content').addEventListener('change', (event) => this.handleBottomChange(event));
+    byId('bottom-content').addEventListener('keydown', (event) => this.handleBottomKey(event));
     byId('main-menu').addEventListener('click', (event) => {
       const trigger = (event.target as Element).closest<HTMLButtonElement>('[data-menu]');
       if (trigger) this.toggleMenu(trigger.dataset.menu!, trigger);
     });
     document.addEventListener('pointerdown', (event) => {
       if (!(event.target as Element).closest('.menu-popup, .menu-trigger')) this.closeMenus();
-      if (!(event.target as Element).closest('.context-menu')) byId('context-menu-root').replaceChildren();
-    });
+      if (!(event.target as Element).closest('.context-menu')) this.closeContextMenu();
+    }, true); // before the canvas gets the press: that may open a new menu
     document.addEventListener('keydown', (event) => this.handleGlobalKeyDown(event), true);
+    window.addEventListener('blur', () => this.closeContextMenu());
+    byId('left-content').addEventListener('contextmenu', (event) => {
+      const row = (event.target as Element).closest<HTMLElement>('[data-tree-kind]');
+      const id = row?.dataset.treeId;
+      if (!row || !id || this.spatialMode) return;
+      event.preventDefault();
+      const kind = row.dataset.treeKind as SelectionRef['kind'];
+      if (!this.host.engine.selection.items.some((item) => item.kind === kind && item.id === id)) this.host.select([{ kind, id }]);
+      this.showContextMenu(event.clientX, event.clientY, this.selectionMenu());
+    });
     window.addEventListener('beforeunload', (event) => {
       if (this.saveRevision !== this.savedRevision) event.preventDefault();
     });
@@ -465,7 +535,7 @@ class StudioApplication {
   private onDocumentChanged(document: EditorDocument, reason: string): void {
     this.workspace.editor.document = document;
     this.lastSaveReason = reason;
-    if (this.spatialMode) this.feedSpatialHarnessData();
+    if (this.benchMode) this.feedBench(); else if (this.spatialMode) this.feedSpatialHarnessData();
     if (!reason.startsWith('preview:') && !reason.startsWith('cancel:')) {
       this.saveRevision += 1;
       this.setSaveIndicator('dirty');
@@ -484,6 +554,7 @@ class StudioApplication {
     byId('selection-status').textContent = selectionDescription(selection);
     this.renderExplorer();
     this.renderInspector();
+    if (this.activeBottomTab === 'cabling') void this.renderBottomPanel();
     this.updateCommandStates();
   }
 
@@ -565,16 +636,26 @@ class StudioApplication {
     root.innerHTML = pages.map((page) => `
       <button class="view-tab${!this.spatialMode && page.id === this.workspace.workspace.activePageId && page.viewKind === this.workspace.workspace.activeViewKind ? ' active' : ''}"
         data-model-id="${escapeAttribute(page.modelId)}" data-page-id="${escapeAttribute(page.id)}" data-view-kind="${escapeAttribute(page.viewKind)}">
-        <span class="view-tab-icon" aria-hidden="true">${page.viewKind === 'schematic' ? '⌁' : '⌑'}</span>${page.viewKind === 'schematic' ? 'Schematic' : page.viewKind === 'layout' ? 'Layout' : escapeHtml(page.name)}
-        <span class="view-tab-purpose">${page.viewKind === 'schematic' ? 'pin-level' : model?.kind === 'assembly' ? 'drawing' : 'topology'}</span>
-      </button>`).join('') + (model && this.host.engine.document.wireOrder.length ? `<button class="view-tab${this.spatialMode ? ' active' : ''}" data-spatial-view="true"><span class="view-tab-icon" aria-hidden="true">3D</span>Product fit<span class="view-tab-purpose">spatial harness</span></button>` : '');
+        <span class="view-tab-icon" aria-hidden="true">${page.viewKind === 'schematic' ? '⌁' : '⌑'}</span>${escapeHtml(this.plant.tabName(page, page.viewKind === 'schematic' ? 'Schematic' : 'Layout'))}
+        ${pages.length > 2 ? '' : `<span class="view-tab-purpose">${page.viewKind === 'schematic' ? 'pin-level' : model?.kind === 'assembly' ? 'drawing' : 'topology'}</span>`}
+      </button>`).join('') + (model?.kind === 'plan' ? '<button class="view-tab view-tab-add" data-sheet-add title="New sheet" aria-label="New sheet">＋</button>' : '') + (model && this.host.engine.document.wireOrder.length ? `<button class="view-tab${this.spatialMode && !this.benchMode ? ' active' : ''}" data-spatial-view="true"><span class="view-tab-icon" aria-hidden="true">3D</span>Product fit<span class="view-tab-purpose">spatial harness</span></button><button class="view-tab${this.benchMode ? ' active' : ''}" data-spatial-view="bench" title="Lay the cables at their real length between real panels, boards and models"><span class="view-tab-icon" aria-hidden="true">3D</span>Bench<span class="view-tab-purpose">panels and cable lengths</span></button>` : '');
+    const open = root.querySelector<HTMLElement>('.view-tab.active');
+    if (open) root.scrollLeft = Math.max(0, open.offsetLeft - root.offsetLeft - (root.clientWidth - open.offsetWidth) / 2);
+  }
+
+  /** The lists over all sheets were read again. */
+  private plantChanged(): void {
+    if (this.activeBottomTab === 'lists' && this.bottomOpen) this.plant.render(byId('bottom-content'));
+    const primary = this.host.engine.selection.primary;
+    const typing = byId('right-content').contains(document.activeElement);
+    if (primary?.kind === 'component' && this.activeRightTab === 'properties' && !typing) this.renderInspector();
   }
 
   private renderBreadcrumb(): void {
     const model = this.workspace.models.find((value) => value.id === this.workspace.workspace.activeModelId);
     const page = this.workspace.pages.find((value) => value.id === this.workspace.workspace.activePageId);
     const surface = model?.kind === 'assembly' ? 'Assembly Builder' : 'Project Builder';
-    byId('breadcrumb').innerHTML = `<strong>${surface}</strong> · ${escapeHtml(this.workspace.meta.name)} / ${escapeHtml(model?.name || 'Model')} / ${escapeHtml(this.spatialMode ? 'Product fit 3D' : page?.name || this.workspace.workspace.activeViewKind)}`;
+    byId('breadcrumb').innerHTML = `<strong>${surface}</strong> · ${escapeHtml(this.workspace.meta.name)} / ${escapeHtml(model?.name || 'Model')} / ${escapeHtml(this.benchMode ? '3D bench' : this.spatialMode ? 'Product fit 3D' : page?.name || this.workspace.workspace.activeViewKind)}`;
   }
 
   private renderLeftPanel(): void {
@@ -619,37 +700,140 @@ class StudioApplication {
 
   private renderLibrary(): void {
     if (this.activeLeftTab !== 'library') return;
+    const families = [...new Set(this.components.map((item) => item.component.labels.subtitle || '').filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const kinds: Array<[string, string]> = [['all', 'Everything'], ['connector', 'Connectors'], ['cable', 'Cables'], ['small', 'Contacts, ferrules, wires'], ['mine', 'My own parts']];
     byId('left-content').innerHTML = `
-      <div class="search-box"><input id="library-search" class="search-input" type="search" placeholder="Search local component and cable library" value="${escapeAttribute(this.libraryQuery)}" /></div>
+      <div class="search-box"><input id="library-search" class="search-input" type="search" placeholder="Part number, family, pins, cores…" value="${escapeAttribute(this.libraryQuery)}" />
+        <div class="library-filter"><select id="library-kind" class="form-control" aria-label="Kind">${kinds.map(([id, label]) => `<option value="${id}"${id === this.libraryKind ? ' selected' : ''}>${label}</option>`).join('')}</select>
+        <select id="library-family" class="form-control" aria-label="Family"><option value="">All families</option>${families.map((name) => `<option${name === this.libraryFamily ? ' selected' : ''}>${escapeHtml(name)}</option>`).join('')}</select></div>
+        <div class="library-filter"><button type="button" class="primary-button" data-library-read title="A connector's or cable's PDF: its part numbers, sizes and ratings are read for you to check">Read a data sheet…</button>
+        <button type="button" class="secondary-button" data-library-new title="Type a connector or a cable in by hand">New part…</button></div></div>
+      <input id="library-file" type="file" accept=".pdf,application/pdf" aria-label="Data sheet to read" hidden />
       <div id="library-results"></div>`;
     this.renderLibraryResults();
+    if (!this.smallParts) {
+      this.smallParts = [];
+      void this.api.get<LibraryPart[]>('/api/parts?kind=contact,terminal,wire&limit=2000').then((parts) => { this.smallParts = parts; this.renderLibraryResults(); }).catch(() => { this.smallParts = null; });
+    }
   }
 
   private renderLibraryResults(): void {
     const root = queryOptional<HTMLElement>('#library-results', byId('left-content'));
     if (!root) return;
-    const q = this.libraryQuery.trim().toLowerCase();
-    const components = this.components.filter((item) => !q || `${item.name} ${item.category} ${item.partNumber} ${item.tags.join(' ')}`.toLowerCase().includes(q));
-    const cables = this.cables.filter((item) => !q || `${item.name} ${item.partNumber} ${item.tags.join(' ')}`.toLowerCase().includes(q));
-    root.innerHTML = `
-      <section class="panel-section">
-        <div class="panel-section-header">Components <span class="count">${components.length}</span></div>
-        <div class="library-grid">${components.map((item) => `
-          <article class="library-card${this.pendingPlacementId === item.id ? ' selected-card' : ''}" data-library-component="${escapeAttribute(item.id)}" tabindex="0">
-            <div class="library-card-title"><span class="type">${escapeHtml(item.category)}</span><span>${escapeHtml(item.name)}</span></div>
-            <div class="library-card-meta">${escapeHtml(item.manufacturer || 'Local')} ${item.partNumber ? `· ${escapeHtml(item.partNumber)}` : ''} · ${item.component.ports.length} ports</div>
-            <div class="tag-list">${item.tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join('')}</div>
-          </article>`).join('') || '<div class="panel-empty">No matching components.</div>'}</div>
-      </section>
-      <section class="panel-section">
-        <div class="panel-section-header">Cables <span class="count">${cables.length}</span></div>
-        <div class="library-grid">${cables.map((item) => `
-          <article class="library-card" data-library-cable="${escapeAttribute(item.id)}" tabindex="0">
-            <div class="library-card-title"><span class="type">Cable</span><span>${escapeHtml(item.name)}</span></div>
-            <div class="library-card-meta">${escapeHtml(item.partNumber || item.definition.kind)} · ${item.definition.cores.length} core${item.definition.cores.length === 1 ? '' : 's'}</div>
-            <div class="core-swatches">${item.definition.cores.map((core) => `<span title="${escapeAttribute(core.label)}" style="background:${escapeAttribute(core.color)}"></span>`).join('')}</div>
-          </article>`).join('') || '<div class="panel-empty">No matching cables.</div>'}</div>
-      </section>`;
+    const words = this.libraryQuery.trim().toLowerCase().split(/\s+/).filter(Boolean), kind = this.libraryKind, family = this.libraryFamily;
+    const has = (text: string, ...exact: unknown[]): boolean => { const low = text.toLowerCase(); return words.every((word) => (/^\d+$/.test(word) ? exact.map(String).includes(word) || low.includes(word) : low.includes(word))); };
+    const own = (tags: string[]): boolean => !tags.includes('catalogue');
+    const components = !['all', 'connector', 'mine'].includes(kind) ? [] : this.components.filter((item) => (kind !== 'mine' || own(item.tags)) && (kind !== 'connector' || item.category === 'connector') && (!family || item.component.labels.subtitle === family)
+      && has(`${item.name} ${item.category} ${item.manufacturer} ${item.partNumber} ${item.tags.join(' ')} ${item.component.labels.description || ''}`, item.component.ports.length));
+    const cables = family || !['all', 'cable', 'mine'].includes(kind) ? [] : this.cables.filter((item) => (kind !== 'mine' || own(item.tags)) && has(`${item.name} ${item.manufacturer} ${item.partNumber} ${item.tags.join(' ')}`, item.definition.cores.length));
+    const small = !['all', 'small', 'mine'].includes(kind) ? [] : (this.smallParts || []).filter((part) => (kind !== 'mine' || part.source !== 'routecore-catalogue') && (!family || part.specs.family === family) && has(`${part.name} ${part.mpn} ${part.manufacturer} ${part.description} ${part.specs.family || ''} ${part.kind}`));
+    const info = (part: string): string => (part ? `<button type="button" class="library-info" data-open-part="${escapeAttribute(part)}" title="Pictures, both halves, sizes and the 3D model">Details</button>` : '');
+    const section = (title: string, count: number, cards: string[]): string => (count ? `<section class="panel-section"><div class="panel-section-header">${title} <span class="count">${count}</span></div><div class="library-grid">${cards.join('')}</div></section>` : '');
+    const html = section('Components', components.length, components.map((item) => `
+          <article class="library-card pictured${this.pendingPlacementId === item.id ? ' selected-card' : ''}" data-library-component="${escapeAttribute(item.id)}" tabindex="0" title="Click, then click the canvas to place it">
+            ${partPicture(item.category === 'connector' ? item.partNumber : '')}
+            <div><div class="library-card-title"><span>${escapeHtml(item.partNumber || item.name)}</span></div>
+            <div class="library-card-meta">${escapeHtml([item.manufacturer || 'Local', item.component.labels.subtitle, `${item.component.ports.length} pins`].filter(Boolean).join(' · '))}</div>
+            <div class="library-card-meta">${escapeHtml(item.component.labels.description || item.name)}</div></div>${item.category === 'connector' ? info(item.partNumber) : ''}
+          </article>`))
+      + section('Cables', cables.length, cables.map((item) => `
+          <article class="library-card pictured" data-library-cable="${escapeAttribute(item.id)}" tabindex="0">
+            ${partPicture(item.partNumber)}
+            <div><div class="library-card-title"><span>${escapeHtml(item.name)}</span></div>
+            <div class="library-card-meta">${escapeHtml(item.manufacturer || 'Local')} · ${escapeHtml(item.definition.kind)} · ${item.definition.cores.length} core${item.definition.cores.length === 1 ? '' : 's'}</div>
+            <div class="core-swatches">${item.definition.cores.slice(0, 16).map((core) => `<span title="${escapeAttribute(core.label)}" style="background:${escapeAttribute(core.color)}"></span>`).join('')}</div></div>${info(item.partNumber)}
+          </article>`))
+      + section('Contacts, ferrules, wires', small.length, small.map((part) => `
+          <article class="library-card pictured" data-open-part="${escapeAttribute(part.id)}" tabindex="0">
+            ${partPicture(part.id)}
+            <div><div class="library-card-title"><span>${escapeHtml(part.mpn)}</span></div>
+            <div class="library-card-meta">${escapeHtml([part.manufacturer, part.kind, part.specs.family].filter(Boolean).join(' · '))}</div>
+            <div class="library-card-meta">${escapeHtml(part.description)}</div></div>
+          </article>`));
+    root.innerHTML = html || `<div class="panel-empty">Nothing in the library matches${kind === 'mine' ? ' yet: read a data sheet or add a part of your own' : ''}.</div>`;
+  }
+
+  /** A part of the store: its pictures, both halves, contacts, sizes and 3D model. */
+  private async openPart(idOrMpn: string): Promise<void> {
+    let part: LibraryPart;
+    try { part = await this.api.get<LibraryPart>(`/api/parts/${encodeURIComponent(idOrMpn)}`); }
+    catch { this.setStatus(`${idOrMpn} is not in the parts store, so there is nothing more to show.`, 'warning'); return; }
+    const component = this.components.find((item) => item.partNumber === part.mpn && item.category === 'connector');
+    let next = '';
+    await this.modal.open<void>({
+      title: [part.manufacturer, part.mpn].filter(Boolean).join(' '), subtitle: part.name === part.mpn ? String(part.specs.family || '') : part.name, size: 'large', hideFooter: true,
+      body: partDialog(part, { place: Boolean(component) && !this.spatialMode, bench: Boolean(this.benchMode && this.benchView) }),
+      onMount: ({ root, close }) => {
+        wireDialog(root, part);
+        root.addEventListener('click', (event) => {
+          const target = event.target as Element, other = target.closest<HTMLElement>('[data-open-part]'), action = target.closest<HTMLElement>('[data-part-do]')?.dataset.partDo;
+          if (other) { next = other.dataset.openPart!; close(); }
+          else if (action === 'place' && component) { close(); this.startPlacing(component.id); }
+          else if (action === 'bench') { close(); void this.benchPart(part); }
+          else if (action === 'delete') { close(); void this.deletePart(part); }
+        });
+      },
+    });
+    if (next) await this.openPart(next);
+  }
+  private startPlacing(id: string): void {
+    this.pendingPlacementId = id;
+    this.setTool('component');
+    this.renderLibraryResults();
+    this.setStatus(`Click the canvas to place ${this.components.find((value) => value.id === id)?.name || 'the component'}.`);
+  }
+  private async benchPart(part: LibraryPart): Promise<void> {
+    try {
+      const answer = await fetch(modelUrl(part));
+      if (!answer.ok) throw new Error(`${part.mpn} has no 3D model.`);
+      await this.benchView?.addModel(await answer.arrayBuffer(), `${part.mpn.replace(/[\\/:*?"<>|]+/g, '-')}.glb`);
+      this.setStatus(`${part.mpn} stands on the bench.`, 'success');
+    } catch (error) { this.setStatus(errorMessage(error), 'error'); }
+  }
+  private async deletePart(part: LibraryPart): Promise<void> {
+    const sure = await this.modal.open<boolean>({ title: `Delete ${part.mpn}?`, body: '<p>The part leaves your library. Drawings that use it keep what they have.</p>', size: 'small', confirmLabel: 'Delete', destructive: true, onConfirm: () => true });
+    if (!sure) return;
+    try {
+      const library = await this.api.delete<{ library: { components: LibraryComponent[]; cables: LibraryCable[] } }>(`/api/parts/${encodeURIComponent(part.id)}`);
+      this.takeLibrary(library.library);
+      this.setStatus(`${part.mpn} was deleted from the library.`, 'success');
+    } catch (error) { this.setStatus(errorMessage(error), 'error'); }
+  }
+  private readDataSheet(): void { query<HTMLInputElement>('#library-file', byId('left-content')).click(); }
+  /** Reads a connector's or cable's data sheet and shows what was found, to check and add. */
+  private async readDocument(file: File): Promise<void> {
+    this.setStatus(`Reading ${file.name}…`);
+    try {
+      const answer = await fetch(`/api/parts/read?name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file });
+      const proposal = await answer.json() as Proposal & { error?: string | { message?: string } };
+      if (!answer.ok) throw new Error((typeof proposal.error === 'string' ? proposal.error : proposal.error?.message) || 'The document could not be read.');
+      if (proposal.kind === 'cable' && !proposal.cables.length) proposal.cables = emptyProposal('cable').cables;
+      if (proposal.kind === 'connector' && !proposal.groups.length) proposal.groups = emptyProposal('connector').groups;
+      this.setStatus(`${file.name}: check what was read.`);
+      await this.addParts(proposal, file.name);
+    } catch (error) { this.setStatus(errorMessage(error), 'error'); toast('The data sheet was not read', errorMessage(error), 'error'); }
+  }
+  private async newPart(): Promise<void> {
+    const kind = await this.modal.open<'connector' | 'cable'>({ title: 'New part', size: 'small', hideFooter: true, body: '<p>What do you want to add?</p><div class="button-row"><button type="button" class="primary-button" data-new="connector">A connector</button><button type="button" class="primary-button" data-new="cable">A cable</button></div>',
+      onMount: ({ body, close }) => body.addEventListener('click', (event) => { const one = (event.target as Element).closest<HTMLElement>('[data-new]'); if (one) close(one.dataset.new as 'connector' | 'cable'); }) });
+    if (kind) await this.addParts(emptyProposal(kind), '');
+  }
+  private async addParts(proposal: Proposal, name: string): Promise<void> {
+    type Saved = { parts: LibraryPart[]; library: { components: LibraryComponent[]; cables: LibraryCable[] } };
+    const saved = await importDialog<Saved>(this.modal, proposal, name, (parts) => this.api.post<Saved>('/api/parts/library', { parts }));
+    if (!saved) return;
+    this.libraryKind = 'mine'; this.libraryFamily = ''; this.libraryQuery = '';
+    this.takeLibrary(saved.library);
+    this.setStatus(`${saved.parts.length} part${saved.parts.length === 1 ? ' is' : 's are'} in the library.`, 'success');
+  }
+  /** The library changed on the server. */
+  private takeLibrary(library: { components: LibraryComponent[]; cables: LibraryCable[] }): void {
+    this.components = library.components;
+    this.cables = library.cables;
+    this.smallParts = null;
+    this.halves.forget();
+    this.renderLibrary();
+    if (this.benchMode) this.feedBench();
   }
 
   private renderBom(): void {
@@ -663,6 +847,7 @@ class StudioApplication {
 
   private renderInspector(): void {
     const root = byId('right-content');
+    if (this.benchMode) return;                                      // the bench keeps this panel itself
     if (this.spatialMode) {
       this.renderSpatialInspector(root);
       return;
@@ -754,6 +939,7 @@ class StudioApplication {
           ${fieldRow('File', `<div class="readout path-field">${escapeHtml(this.workspace.path)}</div>`, { stacked: true })}
           <div class="button-row"><button class="secondary-button" data-action="project-properties">Project properties</button><button class="secondary-button" data-action="integrity-check">Check database</button></div>
         </div></section>
+        ${this.plant.sheetSection()}
         <section class="panel-section"><div class="panel-section-header">Document summary</div><div class="panel-section-body metrics-grid">
           <div><strong>${document.componentOrder.length}</strong><span>Components</span></div><div><strong>${document.wireOrder.length}</strong><span>Wires</span></div><div><strong>${document.labelOrder.length}</strong><span>Labels</span></div><div><strong>${this.host?.engine.validationIssues.length || 0}</strong><span>Issues</span></div>
         </div></section>`;
@@ -797,6 +983,7 @@ class StudioApplication {
           ${fieldRow('Part number', textControl('component-part-number', component.labels.partNumber || ''))}
           ${fieldRow('Description', `<textarea id="component-description" class="form-textarea">${escapeHtml(component.labels.description || '')}</textarea>`, { stacked: true })}
         </div></section>
+        ${this.plant.deviceSection(component)}
         ${this.linksSection(component.metadata)}
         ${component.labels.partNumber ? `<section class="panel-section" id="part-section"><div class="panel-section-header">Part</div><div class="panel-section-body" id="part-body"><div class="hint">Looking up ${escapeHtml(component.labels.partNumber)}…</div></div></section>` : ''}
         <section class="panel-section"><div class="panel-section-header">Transform</div><div class="panel-section-body form-grid">
@@ -881,12 +1068,15 @@ class StudioApplication {
           ${fieldRow('Label', textControl('wire-label', wire.label || ''))}
           ${fieldRow('Signal', textControl('wire-signal', wire.signal || ''))}
           ${fieldRow('Kind', selectControl('wire-kind', wire.kind, WIRE_KINDS))}
+          ${fieldRow('Cable tag', textControl('wire-cable-tag', wire.metadata?.cableTag || '', { placeholder: 'e.g. W1' }))}
+          ${fieldRow('Core', textControl('wire-cable-core', wire.metadata?.cableCoreLabel || '', { placeholder: 'number or colour' }))}
           ${fieldRow('Source', `<div class="readout">${escapeHtml(endpointLabel(wire as WireEdge, 'source', this.host.engine.document as EditorDocument))}</div>`)}
           ${fieldRow('Target', `<div class="readout">${escapeHtml(endpointLabel(wire as WireEdge, 'target', this.host.engine.document as EditorDocument))}</div>`)}
           <div class="button-row"><button class="secondary-button" data-action="wire-reconnect-source">Reconnect source…</button><button class="secondary-button" data-action="wire-reconnect-target">Reconnect target…</button></div>
           ${fieldRow('Locked', `<input id="wire-locked" class="form-control" type="checkbox"${checked(wire.locked)} />`)}
           ${fieldRow('Hidden', `<input id="wire-hidden" class="form-control" type="checkbox"${checked(wire.hidden)} />`)}
         </div></section>
+        ${this.cablingSection(wire as WireEdge)}
         ${this.wirePartSection(wire.metadata)}
         ${this.linksSection(wire.metadata)}
         <section class="panel-section"><div class="panel-section-header">Route</div><div class="panel-section-body form-grid">
@@ -997,46 +1187,46 @@ class StudioApplication {
     return `<section class="panel-section"><div class="panel-section-header">Links <span class="count">${links.length}</span></div><div class="panel-section-body"><div class="button-row">${links.map((link, index) => `<button class="secondary-button" data-action="open-link" data-link-index="${index}" title="${escapeAttribute(String(link.title || link.href || ''))}">${escapeHtml(String(link.label || 'Open'))}</button>`).join('')}</div></div></section>`;
   }
 
+  private cablingSection(wire: WireEdge): string {
+    const document = this.host.engine.document as EditorDocument;
+    const result = computeCabling(document, this.cabling).conductors.find((entry) => entry.wireId === wire.id);
+    if (!result) return '';
+    const names: Record<string, string> = { size: 'Wire size', length: 'Length mm', current: 'Current A', voltage: 'Voltage V', fuse: 'Fuse A', bundle: 'Bundle' };
+    const status = this.cablingStatus(result);
+    const facts = [result.capacityA === null ? '' : `carries about ${result.capacityA.toFixed(1)} A`, result.dropV === null ? '' : `drop ${result.dropV.toFixed(2)} V${result.dropPercent === null ? '' : ` (${result.dropPercent.toFixed(1)} %)`}`, result.cutLengthMm ? `cut ${result.cutLengthMm} mm` : ''].filter(Boolean).join(' · ');
+    return `<section class="panel-section"><div class="panel-section-header">Cabling</div><div class="panel-section-body form-grid">
+      ${this.cablingFields(wire.id, result, bundleOf(document, wire)).map(([field, value, hint]) => fieldRow(names[field], textControl(`cabling-${field}`, value, { placeholder: hint }))).join('')}
+      ${fieldRow('Check', `<div class="readout cable-${status.kind}">${escapeHtml([status.text, facts].filter(Boolean).join(' · '))}</div>`, { stacked: true })}
+    </div></section>`;
+  }
+
   private wirePartSection(metadata: Record<string, unknown> | undefined): string {
-    if (!metadata || (!metadata.mpn && !metadata.lengthMm)) return '';
+    if (!metadata?.mpn) return '';
     return `<section class="panel-section"><div class="panel-section-header">Part</div><div class="panel-section-body form-grid">
       ${fieldRow('Wire', `<div class="readout">${escapeHtml([metadata.manufacturer, metadata.mpn].filter(Boolean).join(' ') || '—')}</div>`)}
       ${metadata.description ? fieldRow('Description', `<div class="readout">${escapeHtml(String(metadata.description))}</div>`) : ''}
-      ${metadata.gaugeAwg ? fieldRow('Gauge', `<div class="readout">${escapeHtml(String(metadata.gaugeAwg))} AWG</div>`) : ''}
-      ${metadata.lengthMm ? fieldRow('Cut length', `<div class="readout">${formatNumber(Number(metadata.lengthMm))} mm</div>`) : ''}
     </div></section>`;
   }
 
   /** The parts store's record of a component's part number: family, mating parts, crimp contacts, datasheet, use. */
   private async fillPartSection(mpn: string): Promise<void> {
-    type Part = { mpn: string; manufacturer: string; name: string; description: string; kind: string; datasheet: string; checked: string;
-      specs: Record<string, unknown>; mateParts?: Part[]; contactParts?: Part[]; usedIn?: Array<{ assembly: string; ref: string }> };
-    let part: Part | null = null;
-    try { part = await this.api.get<Part>(`/api/parts/${encodeURIComponent(mpn)}`); } catch { part = null; }
+    let part: LibraryPart | null = null;
+    try { part = await this.api.get<LibraryPart>(`/api/parts/${encodeURIComponent(mpn)}`); } catch { part = null; }
     const body = document.getElementById('part-body');
     if (!body) return;
     if (!part) {
       body.innerHTML = `<div class="hint">${escapeHtml(mpn)} is not in the parts store. Pick a catalogue part from the Library, or add it with PUT /api/parts.</div>`;
       return;
     }
-    const specs = part.specs || {};
-    const rows: Array<[string, string]> = [
-      ['Part', `${part.manufacturer} ${part.mpn}`],
-      ['Family', String(specs.family || '')],
-      ['Pins', specs.pins ? `${specs.pins}${specs.rows === 2 ? ' (2 rows)' : ''}` : ''],
-      ['Pitch', specs.pitchMm ? `${specs.pitchMm} mm` : ''],
-      ['Gender', String(specs.gender || '')],
-      ['Mount', String(specs.mountStyle || specs.mount || '')],
-      ['Wire', specs.awgMin ? `AWG ${specs.awgMin}–${specs.awgMax}` : ''],
-      ['Rating', specs.ratedCurrentA ? `${specs.ratedCurrentA} A, ${specs.ratedVoltageV} V` : ''],
-    ];
-    const chips = (list: Part[] | undefined) => (list || []).map((p) => `<code title="${escapeAttribute(p.description)}">${escapeHtml(p.mpn)}</code>`).join(' ');
-    body.innerHTML = `<table class="data-table"><tbody>${rows.filter(([, v]) => v).map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(v)}</td></tr>`).join('')}
+    const chips = (list: LibraryPart[] | undefined): string => (list || []).map((p) => `<button type="button" class="part-chip" data-open-part="${escapeAttribute(p.mpn)}" title="${escapeAttribute(p.description)}">${escapeHtml(p.mpn)}</button>`).join(' ');
+    body.innerHTML = `<button type="button" class="part-picture-button" data-open-part="${escapeAttribute(part.id)}" title="More views, both halves and the 3D model">${partPicture(part.id, 'iso', 200, 130)}</button>
+      ${partTable(part)}
+      <table class="data-table"><tbody>
       ${part.mateParts?.length ? `<tr><td>Mates with</td><td>${chips(part.mateParts)}</td></tr>` : ''}
       ${part.contactParts?.length ? `<tr><td>Contacts</td><td>${chips(part.contactParts)}</td></tr>` : ''}
       ${part.usedIn?.length ? `<tr><td>Used in</td><td>${escapeHtml([...new Set(part.usedIn.map((u) => u.assembly))].join(', '))}</td></tr>` : ''}
       </tbody></table>
-      ${part.datasheet ? `<div class="button-row"><a class="secondary-button" href="${escapeAttribute(part.datasheet)}" target="_blank" rel="noopener noreferrer">Datasheet</a></div>` : ''}
+      <div class="button-row"><button type="button" class="secondary-button" data-open-part="${escapeAttribute(part.id)}">Details</button>${part.datasheet ? `<a class="secondary-button" href="${escapeAttribute(part.datasheet)}" target="_blank" rel="noopener noreferrer">Data sheet</a>` : ''}</div>
       ${part.checked === 'scheme' ? '<div class="hint">Number built from the maker\'s scheme: check it in the datasheet before ordering.</div>' : ''}`;
   }
 
@@ -1063,6 +1253,14 @@ class StudioApplication {
           <tr class="problem-row" data-issue-id="${escapeAttribute(issue.id)}"><td class="severity-${escapeAttribute(issue.severity)}">${escapeHtml(issue.severity.toUpperCase())}</td><td class="mono">${escapeHtml(issue.code)}</td><td>${escapeHtml(issue.message)}</td><td class="mono">${escapeHtml(issue.entityIds.join(', '))}</td></tr>`).join('')}</tbody></table>`
         : '<div class="panel-empty success-panel">No validation issues. The current visual model is internally consistent.</div>';
       await this.renderDesignRuleFindings(root);
+      return;
+    }
+    if (this.activeBottomTab === 'cabling') {
+      this.renderCablingPanel(root);
+      return;
+    }
+    if (this.activeBottomTab === 'lists') {
+      this.plant.render(root);
       return;
     }
     if (this.activeBottomTab === 'nets') {
@@ -1112,13 +1310,15 @@ class StudioApplication {
       this.host.select([{ kind: entityRow.dataset.treeKind as SelectionRef['kind'], id: entityRow.dataset.treeId! }]);
       return;
     }
+    const opened = target.closest<HTMLElement>('[data-open-part]');
+    if (opened) { void this.openPart(opened.dataset.openPart!); return; }
+    if (target.closest('[data-library-read]')) { this.readDataSheet(); return; }
+    if (target.closest('[data-library-new]')) { void this.newPart(); return; }
+    const pictured = target.closest<HTMLElement>('.library-card')?.querySelector<HTMLElement>('.library-info');
+    if (pictured && target.classList.contains('part-picture')) { void this.openPart(pictured.dataset.openPart!); return; }      // the picture opens the part, the text places it
     const componentCard = target.closest<HTMLElement>('[data-library-component]');
     if (componentCard) {
-      this.pendingPlacementId = componentCard.dataset.libraryComponent!;
-      this.setTool('component');
-      this.renderLibraryResults();
-      const item = this.components.find((value) => value.id === this.pendingPlacementId);
-      this.setStatus(`Click the canvas to place ${item?.name || 'the component'}.`);
+      this.startPlacing(componentCard.dataset.libraryComponent!);
       return;
     }
     const cableCard = target.closest<HTMLElement>('[data-library-cable]');
@@ -1144,6 +1344,7 @@ class StudioApplication {
 
   private handleInspectorChange(event: Event): void {
     const input = event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+    if (this.benchMode) return;
     if (this.spatialMode) {
       void this.handleSpatialInspectorChange(input);
       return;
@@ -1222,6 +1423,7 @@ class StudioApplication {
   }
 
   private handleDocumentInspectorChange(input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): void {
+    if (this.plant.takeSheetField(input.id, input.value)) return;
     if (input.id === 'project-name-inline' || input.id === 'project-org-inline') {
       void this.updateProjectMeta({
         name: query<HTMLInputElement>('#project-name-inline', byId('right-content')).value,
@@ -1249,6 +1451,7 @@ class StudioApplication {
   }
 
   private handleComponentInspectorChange(componentId: string, input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): void {
+    if (this.plant.takeDeviceField(componentId, input.id, input.value)) return;
     if (input.dataset.bankCollapse) {
       this.host.engine.updateComponent(componentId, (component) => {
         const bank = component.pinBanks.find((value) => value.id === input.dataset.bankCollapse);
@@ -1324,10 +1527,17 @@ class StudioApplication {
   }
 
   private handleWireInspectorChange(wireId: string, input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): void {
+    if (input.id.startsWith('cabling-')) {
+      const problem = this.setCabling([wireId], input.id.slice('cabling-'.length), input.value);
+      if (problem) { toast('Not entered', problem, 'warning'); this.renderInspector(); }
+      return;
+    }
     this.host.engine.updateWire(wireId, (wire) => {
       switch (input.id) {
         case 'wire-label': wire.label = input.value; break;
         case 'wire-signal': wire.signal = input.value; break;
+        case 'wire-cable-tag': wire.metadata = { ...(wire.metadata || {}), cableTag: input.value.trim() }; break;
+        case 'wire-cable-core': wire.metadata = { ...(wire.metadata || {}), cableCoreLabel: input.value.trim() }; break;
         case 'wire-kind': wire.kind = input.value as WireEdge['kind']; break;
         case 'wire-locked': wire.locked = (input as HTMLInputElement).checked; break;
         case 'wire-hidden': wire.hidden = (input as HTMLInputElement).checked; break;
@@ -1475,7 +1685,7 @@ class StudioApplication {
           if (primary?.kind !== 'component') break;
           const component = this.host.engine.document.components[primary.id];
           if (component) {
-            const copy = duplicateComponent(component, this.host.engine.document as EditorDocument);
+            const copy = duplicateComponent(component, this.host.engine.document as EditorDocument, undefined, this.plant.namesInUse());
             this.host.engine.addComponent(copy);
             this.host.select([{ kind: 'component', id: copy.id }]);
           }
@@ -1610,6 +1820,11 @@ class StudioApplication {
 
   private async handleBottomClick(event: MouseEvent): Promise<void> {
     const target = event.target as Element;
+    if (this.activeBottomTab === 'lists') { try { await this.plant.click(target); } catch (error) { this.setStatus(errorMessage(error), 'error'); } return; }
+    if (target.closest('.cable-cell')) return;              // typing in the table, not choosing a row
+    const cabling = target.closest<HTMLElement>('[data-cabling]')?.dataset.cabling;
+    if (cabling === 'suggest') { this.chooseSizes(); return; }
+    if (cabling === 'export') { await this.saveNow(true); this.api.download('cabling-csv', { modelId: this.workspace.workspace.activeModelId }); return; }
     const checkoutButton = target.closest<HTMLButtonElement>('[data-checkout-command]');
     if (checkoutButton) {
       const sequence = Number(checkoutButton.dataset.checkoutCommand);
@@ -1685,7 +1900,82 @@ class StudioApplication {
     await this.switchView(modelId, preferred.id, preferred.viewKind);
   }
 
+  private async openBench(): Promise<void> {
+    const model = this.workspace.models.find((value) => value.id === this.workspace.workspace.activeModelId);
+    if (!model || this.benchMode) return;
+    if (this.spatialMode) this.closeSpatialView();
+    // a control drawing has its devices and wires on its own sheets, a harness on its layout
+    if (this.workspace.workspace.activeViewKind !== 'layout' && !isPlantSheet(this.host.engine.document as EditorDocument)) {
+      const layout = pageForView(this.workspace, model.id, 'layout');
+      if (!layout) return;
+      await this.switchView(model.id, layout.id, 'layout');
+    }
+    byId('bench-host').hidden = false;
+    this.benchView ||= new WorkbenchView(byId('bench-host'), {
+      changed: (bench, reason) => { this.host.engine.execute(reason, (draft) => { draft.metadata = { ...(draft.metadata || {}), workbench: bench }; }); },
+      status: (text, bad) => { this.setStatus(text, bad ? 'warning' : undefined); if (bad) toast('3D bench', text, 'error'); },
+      menu: (x, y, entries) => this.showContextMenu(x, y, entries),
+      panel: () => byId('right-content'),
+      load: async (id) => {
+        const response = await fetch(`/api/project/assets/${encodeURIComponent(id)}`);
+        if (!response.ok) throw new Error(`the model is not in the project (${response.status})`);
+        return response.arrayBuffer();
+      },
+      store: (file, name) => this.api.request<ProjectAsset>(`/api/project/assets?${new URLSearchParams({ modelId: this.workspace.workspace.activeModelId || '', filename: name, role: 'bench-model' }).toString()}`, { method: 'POST', headers: { 'Content-Type': file.type }, body: file }),
+      takeLengths: (lengths) => {
+        this.host.engine.execute('lengths from the 3D bench', (draft) => {
+          for (const { cable, lengthMm } of lengths) for (const id of cable.wireIds) if (draft.wires[id]) draft.wires[id].metadata = { ...(draft.wires[id].metadata || {}), lengthMm };
+        });
+        toast('Lengths set', lengths.length === 1 ? `${lengths[0]!.cable.name}: ${lengths[0]!.lengthMm} mm on ${lengths[0]!.cable.wireIds.length} wires.` : `${lengths.length} cables in the drawing have the lengths of the bench.`, 'success');
+      },
+      showInDrawing: (kind, id) => { this.closeSpatialView(); this.renderAll(); this.host.select([{ kind, id }]); },
+      cabinet: (there) => this.plant.plateDialog(there),
+      labBoards: () => (window.parent === window ? null : this.askLab<{ boards: Array<{ id: string; name: string }> }>('boards').then((answer) => answer.boards)),
+      labBoard: (id) => this.askLab<{ name: string; glb: ArrayBuffer }>('board', { id }),
+    });
+    this.spatialMode = true;
+    this.benchMode = true;
+    this.host.setInputEnabled(false);
+    byId('canvas-shell').dataset.spatial = 'true';
+    byId('tool-rail').hidden = true;
+    this.feedBench(true);
+    this.renderViewTabs();
+    this.renderBreadcrumb();
+    this.updateCommandStates();
+    this.setStatus('3D bench · drag a cable to fold it, a connector to move it over a surface; right-click for more.');
+  }
+
+  private feedBench(fit = false): void {
+    if (!this.benchMode || !this.benchView) return;
+    const document = this.host.engine.document as EditorDocument, geometries = this.host.engine.geometries as Record<string, { worldBody?: { x: number; y: number; width: number; height: number } }>;
+    const cables = benchCables(document, this.cabling, new Map(this.cables.map((cable) => [cable.id, cable.definition as CableDefinition]))), used = new Set(cables.flatMap((cable) => [cable.a, cable.b]));
+    const connectors = [...used].map((id) => {
+      const component = document.components[id]!, box = geometries[id]?.worldBody, parts = this.halves.of(component.labels.partNumber);
+      return { ...(parts ? { parts } : {}), id, name: component.designator || id, ports: component.ports.length, x: box ? box.x + box.width / 2 : component.position.x, y: box ? box.y + box.height / 2 : component.position.y };
+    }).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+    this.benchView.open(document.metadata?.workbench as WorkbenchDocument | undefined, cables, connectors, fit);
+    void this.halves.load([...used].map((id) => document.components[id]?.labels.partNumber || '')).then((more) => { if (more) this.feedBench(); });      // the connectors get their real shape
+  }
+
+  /** Asks the embeddyn Lab that frames the studio; its answer comes back as a message with the same number. */
+  private askLab<T>(what: 'boards' | 'board', more: Record<string, unknown> = {}): Promise<T> {
+    const ask = crypto.randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const done = (): void => { window.clearTimeout(timer); window.removeEventListener('message', answer); };
+      const answer = (event: MessageEvent): void => {
+        const data = event.data as { type?: string; ask?: string; error?: string } | null;
+        if (event.source !== window.parent || data?.type !== 'embeddyn:answer' || data.ask !== ask) return;
+        done();
+        if (data.error) reject(new Error(data.error)); else resolve(data as T);
+      };
+      const timer = window.setTimeout(() => { done(); reject(new Error('The embeddyn Lab did not answer: reload its page once.')); }, 20000);
+      window.addEventListener('message', answer);
+      window.parent.postMessage({ type: `routecore:${what}`, ask, ...more }, '*');
+    });
+  }
+
   private async openSpatialView(): Promise<void> {
+    if (this.benchMode) this.closeSpatialView();
     const model = this.workspace.models.find((value) => value.id === this.workspace.workspace.activeModelId);
     if (!model) return;
     if (!this.host.engine.document.wireOrder.length) {
@@ -1745,6 +2035,8 @@ class StudioApplication {
     this.host?.setInputEnabled(true);
     if (!this.spatialMode) return;
     this.spatialMode = false;
+    this.benchMode = false;
+    byId('bench-host').hidden = true;
     delete byId('canvas-shell').dataset.spatial;
     byId('spatial-host').hidden = true;
     byId('tool-rail').hidden = false;
@@ -1927,7 +2219,9 @@ class StudioApplication {
     this.host.load(result.editor.document, result.workspace.viewportState);
     this.host.setTheme(this.theme === 'dark');
     this.host.setDrawingElements(result.drawingElements);
+    this.host.setNotes({});
     this.renderAll();
+    void this.plant.refresh();
     document.title = `${this.workspace.meta.name} — ${APPLICATION_NAME}`;
     this.log('info', `Opened ${viewKind} view for ${modelId}.`);
     this.setStatus(`Opened ${viewKind} view.`, 'success');
@@ -1962,7 +2256,7 @@ class StudioApplication {
       this.activateLibraryPlacement();
       return;
     }
-    const component = instantiateLibraryComponent(definition, point, this.host.engine.document as EditorDocument);
+    const component = instantiateLibraryComponent(definition, point, this.host.engine.document as EditorDocument, this.plant.namesInUse());
     this.host.engine.addComponent(component);
     this.host.select([{ kind: 'component', id: component.id }]);
     this.setStatus(`${component.designator} placed. Click again to place another or press V to return to Select.`, 'success');
@@ -1977,8 +2271,8 @@ class StudioApplication {
 
   private updateCommandStates(): void {
     const primary = this.host?.engine.selection.primary;
-    (byId('undo') as HTMLButtonElement).disabled = this.spatialMode || !this.host?.engine.canUndo;
-    (byId('redo') as HTMLButtonElement).disabled = this.spatialMode || !this.host?.engine.canRedo;
+    (byId('undo') as HTMLButtonElement).disabled = (this.spatialMode && !this.benchMode) || !this.host?.engine.canUndo;
+    (byId('redo') as HTMLButtonElement).disabled = (this.spatialMode && !this.benchMode) || !this.host?.engine.canRedo;
     (byId('rotate-selection') as HTMLButtonElement).disabled = this.spatialMode || !this.host?.engine.selection.items.some((item) => item.kind === 'component');
     (byId('tool-delete') as HTMLButtonElement).disabled = this.spatialMode || !primary;
     (byId('auto-route') as HTMLButtonElement).disabled = this.spatialMode || Boolean(primary) && !this.host?.engine.selection.items.some((item) => item.kind === 'wire');
@@ -2024,6 +2318,7 @@ class StudioApplication {
     const run = async (): Promise<void> => {
       if (!this.host) return;
       if (!force && this.saveRevision === this.savedRevision) return;
+      if (this.saveConflict) throw new Error('This drawing was changed elsewhere: choose which version to keep first.');
       this.setSaveIndicator('saving');
       const targetRevision = this.saveRevision;
       try {
@@ -2033,6 +2328,7 @@ class StudioApplication {
           pageId: this.workspace.workspace.activePageId,
           viewKind: this.workspace.workspace.activeViewKind,
           document: this.host.engine.document,
+          baseContentHash: this.workspace.editor.contentHash,
           viewportState: this.currentViewport,
           selectedEntities: selection,
           panelState: {
@@ -2048,8 +2344,17 @@ class StudioApplication {
         this.savedRevision = Math.max(this.savedRevision, targetRevision);
         this.setSaveIndicator(this.savedRevision === this.saveRevision ? 'saved' : 'dirty');
         if (result.changed) this.log('info', `Saved document revision ${result.revision} to SQLite.`);
+        if (result.changed && this.activeBottomTab === 'problems' && this.bottomOpen) void this.renderBottomPanel();
+        if (result.changed) void this.plant.refresh();
       } catch (error) {
         this.setSaveIndicator('error');
+        if (error instanceof ApiError && error.status === 409) {
+          this.saveConflict = true;
+          void this.resolveSaveConflict();
+          throw error;
+        }
+        // the server may be restarting: try again until it is there
+        if (!(error instanceof ApiError)) window.setTimeout(() => void this.saveNow().catch(() => undefined), 3000);
         toast('Local save failed', errorMessage(error), 'error', 7000);
         this.log('error', `Save failed: ${errorMessage(error)}`);
         throw error;
@@ -2060,6 +2365,158 @@ class StudioApplication {
     const scheduled = this.saveChain.then(run, run);
     this.saveChain = scheduled.catch(() => undefined);
     return scheduled;
+  }
+
+  /** Somebody else saved this drawing: nothing is written until the person chooses one of the two versions. */
+  private async resolveSaveConflict(): Promise<void> {
+    const keep = await this.modal.open<boolean>({
+      title: 'This drawing was changed in another window or program',
+      body: '<div class="callout warning">Your last changes here are not saved yet. Keep them, or load the other version. The version you do not choose stays in the History tab if it was saved.</div>',
+      confirmLabel: 'Keep my version', cancelLabel: 'Load the other version', dismissible: false,
+      onConfirm: () => true,
+    });
+    const { activeModelId, activePageId, activeViewKind } = this.workspace.workspace;
+    const editor = await this.api.get<WorkspacePayload['editor']>(`/api/project/document?modelId=${encodeURIComponent(activeModelId || '')}&pageId=${encodeURIComponent(activePageId || '')}&viewKind=${encodeURIComponent(activeViewKind)}`);
+    this.saveConflict = false;
+    if (keep) {
+      this.workspace.editor.contentHash = editor.contentHash;
+      this.saveRevision += 1;
+      await this.saveNow(true);
+      return;
+    }
+    this.workspace.editor = editor;
+    this.saveRevision = 0;
+    this.savedRevision = 0;
+    this.host.load(editor.document, this.currentViewport);
+    this.renderAll();
+    this.setSaveIndicator('saved');
+  }
+
+  private async loadCabling(): Promise<void> {
+    try { this.cabling = cablingConfig((await this.api.get<ProjectSettings>('/api/project/settings')).cabling); }
+    catch (error) { this.log('error', `Could not read the cabling settings: ${errorMessage(error)}`); }
+  }
+
+  /** One entered value into conductors: an empty one is taken away. Returns why it was refused, if it was. */
+  private setCabling(wireIds: string[], field: string, raw: string): string | null {
+    const value = raw.trim();
+    let stored: string | number | null = value || null;
+    if (value && field === 'size') {
+      stored = parseSize(value);
+      if (!stored) return `"${value}" is not a wire size: write 0.5, 0.5 mm² or AWG 20.`;
+    } else if (value && field !== 'bundle') {
+      stored = Number(value.replace(',', '.'));
+      if (!(stored > 0) || !Number.isFinite(stored)) return `"${value}" is not a number above zero.`;
+    }
+    const key = ({ size: 'sizeMm2', length: 'lengthMm', current: 'currentA', voltage: 'voltageV', fuse: 'fuseA', bundle: 'bundle' } as Record<string, string>)[field];
+    if (!key) return null;
+    this.host.engine.execute('Edit cabling', (draft) => {
+      for (const id of wireIds) {
+        const wire = draft.wires[id];
+        if (!wire) continue;
+        const metadata: Record<string, unknown> = { ...(wire.metadata || {}) };
+        if (field === 'size') delete metadata.gaugeAwg;
+        if (stored === null) delete metadata[key]; else metadata[key] = stored;
+        wire.metadata = metadata;
+      }
+    });
+    return null;
+  }
+
+  private cablingFields(id: string, result: ConductorResult, bundle: string): Array<[string, string, string]> {
+    const number = (value: number | null) => (value === null ? '' : String(Number(value.toFixed(3))));
+    return [['size', sizeText(result.sizeMm2), 'mm² or AWG'], ['length', result.lengthFrom === 'entered' ? number(result.lengthMm) : '', result.lengthMm ? `${Math.round(result.lengthMm)} drawn` : 'mm'],
+      ['current', number(result.currentA), 'A'], ['voltage', number(result.voltageV), 'V'], ['fuse', number(result.fuseA), 'A'], ['bundle', String(this.host.engine.document.wires[id]?.metadata?.bundle ?? ''), bundle]];
+  }
+
+  private cablingStatus(result: ConductorResult): { kind: 'ok' | 'bad' | 'open'; text: string } {
+    const { capacityA, currentA, fuseA, dropPercent, sizeMm2 } = result;
+    const better = suggestSize(result, this.cabling);
+    const over = capacityA !== null && ((currentA || 0) > capacityA || (fuseA || 0) > capacityA);
+    const drops = dropPercent !== null && dropPercent > this.cabling.maximumDropPercent;
+    if (over || drops) return { kind: 'bad', text: `${over ? 'too thin' : 'drop too high'}${better ? `: use ${sizeText(better)}` : ''}` };
+    if (!sizeMm2) return { kind: 'open', text: better ? `needs ${sizeText(better)}` : 'no size' };
+    return currentA ? { kind: 'ok', text: 'OK' } : { kind: 'open', text: 'no current' };
+  }
+
+  private renderCablingPanel(root: HTMLElement): void {
+    const document = this.host.engine.document as EditorDocument;
+    const { conductors, bundles } = computeCabling(document, this.cabling);
+    const chosen = new Set(this.host.engine.selection.items.filter((item) => item.kind === 'wire').map((item) => item.id));
+    const thick = new Map(bundles.map((bundle) => [bundle.name, bundle]));
+    const fixed = (value: number | null, digits: number, unit = '') => (value === null ? '—' : `${value.toFixed(digits)}${unit}`);
+    const active = window.document.activeElement as HTMLElement | null;
+    const focus = active?.dataset.cable ? `[data-cable="${CSS.escape(active.dataset.cable)}"][data-field="${active.dataset.field}"]` : null;
+    const top = root.scrollTop;
+    const rows = conductors.map((result) => {
+      const wire = document.wires[result.wireId];
+      const status = this.cablingStatus(result);
+      const bundle = thick.get(result.bundle);
+      return `<tr class="${chosen.has(result.wireId) ? 'selected' : ''}" data-net-wire="${escapeAttribute(result.wireId)}"><td><span class="wire-dot" style="background:${escapeAttribute(primaryPatternColor(wire.style.pattern))}"></span>${escapeHtml(wire.label || result.wireId)}</td><td>${escapeHtml(endpointLabel(wire, 'source', document))} → ${escapeHtml(endpointLabel(wire, 'target', document))}</td>${this.cablingFields(result.wireId, result, result.bundle).map(([field, value, hint]) => `<td><input class="cable-cell${field === 'bundle' ? ' wide' : ''}" data-cable="${escapeAttribute(result.wireId)}" data-field="${field}" aria-label="${field} of ${escapeAttribute(wire.label || result.wireId)}" value="${escapeAttribute(value)}" placeholder="${escapeAttribute(hint)}" /></td>`).join('')}<td>${fixed(result.capacityA, 1, ' A')}</td><td>${result.loadPercent === null ? '—' : `${Math.round(result.loadPercent)} %`}</td><td>${result.dropV === null ? '—' : `${result.dropV.toFixed(2)} V${result.dropPercent === null ? '' : ` · ${result.dropPercent.toFixed(1)} %`}`}</td><td>${result.cutLengthMm || '—'}</td><td>${fixed(bundle?.outerDiameterMm ?? null, 1, ' mm')}</td><td class="cable-${status.kind}">${escapeHtml(status.text)}</td></tr>`;
+    }).join('');
+    const setting = (id: keyof CablingConfig, label: string) => `<label>${label} <input class="cable-cell" data-cabling-setting="${id}" value="${this.cabling[id]}" /></label>`;
+    root.innerHTML = conductors.length ? `
+      <div class="cabling-bar">${setting('ambientC', 'Ambient °C')}${setting('insulationC', 'Insulation °C')}${setting('maximumDropPercent', 'Drop limit %')}${setting('slackPercent', 'Slack %')}${setting('endAllowanceMm', 'Ends mm')}${setting('mmPerUnit', 'mm per drawing unit')}
+        <button class="secondary-button" data-cabling="suggest" title="Give every conductor that has a current or a fuse and is too thin, or has no size, the thinnest size that is enough">Choose sizes</button><button class="secondary-button" data-cabling="export">CSV</button>
+        <span class="hint">${chosen.size > 1 ? `A value typed in a selected row goes to all ${chosen.size} selected wires.` : 'Select several wires to fill them in one step. Capacity is an estimate; the standard you work to decides.'}</span></div>
+      <table class="data-table cabling-table"><thead><tr>${['Wire', 'From → to', 'Size', 'Length mm', 'Current A', 'Voltage V', 'Fuse A', 'Bundle', 'Carries', 'Load', 'Drop (both ways)', 'Cut mm', 'Bundle ⌀', 'Check'].map((name) => `<th>${name}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`
+      : '<div class="panel-empty">No conductors yet. Draw wires from pin to pin, then give them sizes, lengths and currents here.</div>';
+    root.scrollTop = top;
+    if (focus) root.querySelector<HTMLInputElement>(focus)?.focus();
+  }
+
+  private handleBottomChange(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const setting = input.dataset.cablingSetting as keyof CablingConfig | undefined;
+    if (setting) {
+      this.cabling = cablingConfig({ ...this.cabling, [setting]: input.value.replace(',', '.') });
+      const { setLengthStepMm: _step, ...stored } = this.cabling;
+      void this.api.put('/api/project/settings', { cabling: stored }).catch((error) => toast('Cabling settings not saved', errorMessage(error), 'error'));
+      void this.renderBottomPanel();
+      return;
+    }
+    const id = input.dataset.cable;
+    if (!id) return;
+    const chosen = this.host.engine.selection.items.filter((item) => item.kind === 'wire').map((item) => item.id);
+    const problem = this.setCabling(chosen.includes(id) ? chosen : [id], input.dataset.field || '', input.value);
+    if (problem) {
+      toast('Not entered', problem, 'warning');
+      void this.renderBottomPanel();
+    }
+  }
+
+  /** Enter goes to the same column of the next row, as in a spreadsheet. */
+  private handleBottomKey(event: KeyboardEvent): void {
+    const input = event.target as HTMLInputElement;
+    if (event.key !== 'Enter' || !input.dataset?.cable) return;
+    event.preventDefault();
+    const next = input.closest('tr')?.[event.shiftKey ? 'previousElementSibling' : 'nextElementSibling']?.querySelector<HTMLInputElement>(`[data-field="${input.dataset.field}"]`) || null;
+    const id = next?.dataset.cable;
+    input.blur();
+    if (id) {
+      const cell = byId('bottom-content').querySelector<HTMLInputElement>(`[data-cable="${CSS.escape(id)}"][data-field="${input.dataset.field}"]`);
+      cell?.focus();
+      cell?.select();
+    }
+  }
+
+  private chooseSizes(): void {
+    const { conductors } = computeCabling(this.host.engine.document as EditorDocument, this.cabling);
+    const sizes = new Map<string, number>();
+    let without = 0;
+    for (const result of conductors) {
+      const better = suggestSize(result, this.cabling);
+      if (better && better > (result.sizeMm2 || 0)) sizes.set(result.wireId, better);
+      else if (!better && (result.currentA || result.fuseA)) without += 1;
+    }
+    if (sizes.size) this.host.engine.execute('Choose wire sizes', (draft) => {
+      for (const [id, size] of sizes) {
+        const metadata: Record<string, unknown> = { ...(draft.wires[id].metadata || {}), sizeMm2: size };
+        delete metadata.gaugeAwg;
+        draft.wires[id].metadata = metadata;
+      }
+    });
+    toast(sizes.size ? `${sizes.size} wire sizes chosen` : 'No size to change', [sizes.size ? 'Undo takes them back.' : 'Conductors need a current or a fuse for this.', without ? `${without} need more than ${sizeText(120)}: split them or shorten the run.` : ''].filter(Boolean).join(' '), without ? 'warning' : 'info');
   }
 
   private async checkpoint(): Promise<void> {
@@ -2162,7 +2619,11 @@ class StudioApplication {
     this.host.load(this.workspace.editor.document, this.workspace.workspace.viewportState);
     this.host.setTheme(this.theme === 'dark');
     this.host.setDrawingElements(this.workspace.drawingElements || []);
+    this.saveConflict = false;
+    await this.loadCabling();
+    this.host.setNotes({});
     this.renderAll();
+    void this.plant.refresh();
     document.title = `${this.workspace.meta.name} — ${APPLICATION_NAME}`;
     this.setSaveIndicator('saved');
     this.setStatus(message, 'success');
@@ -3275,7 +3736,7 @@ class StudioApplication {
     section.innerHTML = `
       <div class="panel-subtitle">Design rules (saved model): ${summary.error + summary.blocker} errors, ${summary.warning} warnings, ${summary.info} notes, ${summary.waived} waived</div>
       <table class="data-table"><thead><tr><th>Severity</th><th>Rule</th><th>Message</th><th>Entities</th><th></th></tr></thead><tbody>${this.designRuleFindings.map((finding) => `
-        <tr class="problem-row" data-finding="${escapeAttribute(finding.fingerprint)}"><td class="severity-${escapeAttribute(finding.waived ? 'info' : finding.severity === 'blocker' ? 'error' : finding.severity)}">${escapeHtml(finding.waived ? 'WAIVED' : finding.severity.toUpperCase())}</td><td class="mono" title="${escapeAttribute(finding.title)}">${escapeHtml(finding.ruleId)}</td><td>${escapeHtml(finding.message)}${finding.waived && finding.waiverReason ? ` <em>(${escapeHtml(finding.waiverReason)})</em>` : ''}</td><td class="mono">${escapeHtml(finding.entities.map((entity) => this.entityName(entity.id)).join(', '))}</td><td><button class="btn btn-ghost btn-small" data-waive="${escapeAttribute(finding.fingerprint)}" data-waived="${finding.waived ? '1' : ''}">${finding.waived ? 'Unwaive' : 'Waive'}</button></td></tr>`).join('')}</tbody></table>`;
+        <tr class="problem-row" data-finding="${escapeAttribute(finding.fingerprint)}"><td class="severity-${escapeAttribute(finding.waived ? 'info' : finding.severity === 'blocker' ? 'error' : finding.severity)}">${escapeHtml(finding.waived ? 'WAIVED' : finding.severity.toUpperCase())}</td><td class="mono" title="${escapeAttribute(finding.title)}">${escapeHtml(finding.ruleId)}</td><td>${escapeHtml(finding.message)}${finding.waived && finding.waiverReason ? ` <em>(${escapeHtml(finding.waiverReason)})</em>` : ''}</td><td class="mono">${escapeHtml(finding.entities.slice(0, 8).map((entity) => this.entityName(entity.id)).join(', '))}${finding.entities.length > 8 ? ` +${finding.entities.length - 8}` : ''}</td><td><button class="btn btn-ghost btn-small" data-waive="${escapeAttribute(finding.fingerprint)}" data-waived="${finding.waived ? '1' : ''}">${finding.waived ? 'Unwaive' : 'Waive'}</button></td></tr>`).join('')}</tbody></table>`;
     if (root.querySelector('.success-panel')) root.innerHTML = '';
     root.append(section);
   }
@@ -3297,8 +3758,12 @@ class StudioApplication {
   private async toggleWaiver(fingerprint: string, waived: boolean): Promise<void> {
     let reason = '';
     if (!waived) {
-      const answer = window.prompt('Reason for the waiver (it is kept in the project and shown in the validation export):', '');
-      if (answer === null) return;
+      const answer = await this.modal.open<string>({
+        title: 'Waive this finding', size: 'small', confirmLabel: 'Waive',
+        body: fieldRow('Reason (kept in the project and shown in the validation export)', '<input id="waiver-reason" class="form-control" />', { stacked: true }),
+        onConfirm: (context) => context.root.querySelector<HTMLInputElement>('#waiver-reason')!.value,
+      });
+      if (answer === undefined) return;
       reason = answer;
     }
     await this.api.put('/api/project/design-rules/waiver', { fingerprint, reason, remove: waived });
@@ -3519,6 +3984,14 @@ class StudioApplication {
       insert: [
         { label: 'Library component', icon: '▣', shortcut: 'C', action: () => this.activateLibraryPlacement() },
         { label: 'New component definition…', icon: '◫', action: () => this.componentCreatorDialog() },
+        { separator: true },
+        { label: 'Terminal strip…', icon: '⊟', action: () => this.plant.insertDialog('terminal') },
+        { label: 'PLC card…', icon: '▤', action: () => this.plant.insertDialog('plc') },
+        { label: 'Relay with contacts…', icon: '⎍', action: () => this.plant.insertDialog('relay') },
+        { label: 'Contact of a device…', icon: '⟋', action: () => this.plant.insertDialog('contact') },
+        { label: 'Interruption point…', icon: '↦', action: () => this.plant.insertDialog('link') },
+        { label: 'New sheet…', icon: '＋', action: () => this.plant.newSheet() },
+        { separator: true },
         { label: 'Annotation label', icon: 'T', shortcut: 'L', action: () => this.setTool('label') },
         { label: 'Cable definition…', icon: '≋', action: () => this.cableCreatorDialog() },
         { separator: true },
@@ -3572,7 +4045,7 @@ class StudioApplication {
     for (const id of selected) {
       const component = document.components[id];
       if (!component) continue;
-      const copy = duplicateComponent(component, this.host.engine.document as EditorDocument, { x: 28, y: 28 });
+      const copy = duplicateComponent(component, this.host.engine.document as EditorDocument, { x: 28, y: 28 }, this.plant.namesInUse());
       this.host.engine.addComponent(copy);
       created.push({ kind: 'component', id: copy.id });
     }
@@ -3630,54 +4103,204 @@ class StudioApplication {
     // Right-click cancels any in-flight placement/drawing action instead of
     // opening a menu (same as Esc).
     if (this.cancelActiveAction()) {
-      byId('context-menu-root').replaceChildren();
+      this.closeContextMenu();
       return;
     }
-    const root = byId('context-menu-root');
-    root.replaceChildren();
     if (hit) {
-      if (hit.kind === 'component-body' || hit.kind === 'component-header') this.host.select([{ kind: 'component', id: hit.entityId }]);
-      else if (hit.kind === 'port' && typeof hit.subId === 'string') this.host.select([{ kind: 'port', id: hit.entityId, subId: hit.subId }]);
-      else if (hit.kind === 'wire' || hit.kind === 'route-segment' || hit.kind === 'route-waypoint') this.host.select([{ kind: 'wire', id: hit.entityId, subId: hit.subId }]);
-      else if (hit.kind === 'label') this.host.select([{ kind: 'label', id: hit.entityId }]);
-    }
+      const kinds: Record<string, SelectionRef['kind']> = { 'component-body': 'component', 'component-header': 'component', wire: 'wire', 'route-segment': 'wire', 'route-waypoint': 'wire', label: 'label' };
+      const kind = kinds[hit.kind];
+      const items = this.host.engine.selection.items;
+      if (hit.kind === 'port' && typeof hit.subId === 'string') this.host.select([{ kind: 'port', id: hit.entityId, subId: hit.subId }]);
+      else if (kind) {
+        // on one of several selected things the menu is for all of them
+        const rest = items.filter((item) => !(item.kind === kind && item.id === hit.entityId));
+        this.host.select([{ kind, id: hit.entityId, ...(kind === 'wire' && hit.subId !== undefined ? { subId: hit.subId } : {}) }, ...(rest.length < items.length ? rest : [])]);
+      }
+    } else this.host.engine.clearSelection();
+    const canvas = byId('canvas-shell').getBoundingClientRect();
+    this.showContextMenu(canvas.left + screenPoint.x, canvas.top + screenPoint.y, hit ? this.selectionMenu() : this.sheetMenu(worldPoint));
+  }
+
+  /** The menu key: for what is selected, else for the sheet. */
+  private openContextMenuByKey(): void {
+    const canvas = byId('canvas-shell').getBoundingClientRect();
     const primary = this.host.engine.selection.primary;
-    const entries: MenuEntry[] = [];
-    if (primary?.kind === 'component') entries.push(
-      { label: 'Edit pin matrix…', icon: '▦', action: () => this.editComponentPinsDialog(primary.id) },
-      { label: 'Duplicate', icon: '⧉', action: () => this.duplicateSelectedComponents() },
-      { label: 'Rotate 90°', icon: '↻', action: () => this.host.rotateSelection() },
-      { label: 'Add BOM assignment…', icon: '☷', action: () => this.bomDialog() },
-      { separator: true },
-      { label: 'Delete and detach wires', icon: '⌫', action: () => this.host.deleteSelection(true) },
-    );
-    else if (primary?.kind === 'wire') entries.push(
-      { label: 'Auto-route', icon: '⌗', action: () => this.host.autoRouteSelection() },
-      { label: 'Reconnect source…', icon: '⌁', action: () => void this.destinationDialog(primary.id, 'source') },
-      { label: 'Reconnect target…', icon: '⌁', action: () => void this.destinationDialog(primary.id, 'target') },
-      { label: 'Add wire label', icon: 'T', action: () => this.addLabelForWire(primary.id) },
-      { label: 'Assign cable core…', icon: '≋', action: () => { this.activeLeftTab = 'library'; this.renderLeftPanel(); } },
-      { label: 'Add BOM assignment…', icon: '☷', action: () => this.bomDialog() },
-      { separator: true },
-      { label: 'Delete wire', icon: '⌫', action: () => this.host.deleteSelection(true) },
-    );
-    else if (primary?.kind === 'port') entries.push(
+    const node = primary ? queryOptional<Element>(`[data-${primary.kind === 'port' ? 'component' : primary.kind}-id="${CSS.escape(primary.id)}"]`, byId('canvas-shell')) : null;
+    const box = node?.getBoundingClientRect();
+    const x = box ? clamp(box.left + box.width / 2, canvas.left, canvas.right) : canvas.left + canvas.width / 2;
+    const y = box ? clamp(box.top + box.height / 2, canvas.top, canvas.bottom) : canvas.top + canvas.height / 2;
+    const { pan, zoom } = this.host.viewport;
+    this.showContextMenu(x, y, primary ? this.selectionMenu() : this.sheetMenu({ x: (canvas.width / 2 - pan.x) / zoom, y: (canvas.height / 2 - pan.y) / zoom }));
+  }
+
+  private showProperties(): void {
+    this.activeRightTab = 'properties';
+    this.updateTabButtons('[data-right-tab]', this.activeRightTab, 'rightTab');
+    this.renderInspector();
+    queryOptional<HTMLInputElement>('input:not([type=checkbox]), select', byId('right-content'))?.focus();
+  }
+
+  private selectionMenu(): MenuEntry[] {
+    const engine = this.host.engine;
+    const document = engine.document;
+    const primary = engine.selection.primary;
+    if (!primary) return [];
+    const ids = engine.selection.items.filter((item) => item.kind === primary.kind).map((item) => item.id);
+    const many = ids.length > 1 ? ` (${ids.length})` : '';
+    const node = (id: string): { locked?: boolean; hidden?: boolean } | undefined => (primary.kind === 'component' ? document.components[id] : primary.kind === 'wire' ? document.wires[id] : document.labels[id]);
+    const locked = ids.every((id) => node(id)?.locked);
+    const change = (label: string, mutate: (item: { locked?: boolean; hidden?: boolean }) => void): void => {
+      engine.execute(label, (draft, impact) => {
+        for (const id of ids) {
+          const item = primary.kind === 'component' ? draft.components[id] : primary.kind === 'wire' ? draft.wires[id] : draft.labels[id];
+          if (!item) continue;
+          mutate(item);
+          if (primary.kind === 'component') impact.changedComponents.push(id);
+          if (primary.kind === 'wire') impact.reroutedWires.push(id);
+        }
+      });
+    };
+    const lock: MenuEntry = { label: `${locked ? 'Unlock' : 'Lock'}${many}`, icon: locked ? '○' : '●', action: () => change(locked ? 'Unlock' : 'Lock', (item) => { item.locked = !locked; }) };
+    const properties: MenuEntry = { label: 'Properties', icon: '≡', action: () => this.showProperties() };
+    const bom: MenuEntry = { label: 'Add BOM assignment…', icon: '☷', action: () => this.bomDialog() };
+    if (primary.kind === 'component') {
+      const chosen = new Set(ids);
+      const wires = document.wireOrder.filter((id) => [document.wires[id]?.source, document.wires[id]?.target].some((end) => end?.kind === 'port' && chosen.has(end.componentId)));
+      const entries: MenuEntry[] = [
+        properties,
+        ...(ids.length > 1 ? [] : this.plant.partnerMenu(primary.id)),
+        ...this.plant.moveMenu(ids),
+        { label: 'Edit pin matrix…', icon: '▦', disabled: ids.length > 1, action: () => this.editComponentPinsDialog(primary.id) },
+        { label: `Duplicate${many}`, icon: '⧉', shortcut: 'Ctrl+D', action: () => this.duplicateSelectedComponents() },
+        { label: `Rotate 90°${many}`, icon: '↻', shortcut: 'R', disabled: locked, action: () => this.host.rotateSelection() },
+        lock,
+        { separator: true },
+      ];
+      if (ids.length > 1) entries.push(
+        { label: 'Align left edges', icon: '⇤', action: () => this.alignComponents(ids, 'x') },
+        { label: 'Align top edges', icon: '⤒', action: () => this.alignComponents(ids, 'y') },
+        { label: 'Same gaps across', icon: '⇔', disabled: ids.length < 3, action: () => this.spreadComponents(ids, 'x') },
+        { label: 'Same gaps down', icon: '⇕', disabled: ids.length < 3, action: () => this.spreadComponents(ids, 'y') },
+        { separator: true },
+      );
+      entries.push(
+        { label: `Select its wires (${wires.length})`, icon: '⌁', disabled: !wires.length, action: () => this.host.select(wires.map((id) => ({ kind: 'wire', id }))) },
+        { label: 'Route its wires again', icon: '⌗', disabled: !wires.length, action: () => { engine.autoRoute(wires); } },
+        { label: 'Zoom to it', icon: '◎', action: () => this.host.centerOnSelection() },
+        { label: `Hide${many}`, icon: '◌', action: () => { change('Hide', (item) => { item.hidden = true; }); engine.clearSelection(); this.setStatus('Hidden. A right click on the empty sheet brings hidden parts back.'); } },
+        bom,
+        { separator: true },
+        { label: `Delete and detach wires${many}`, icon: '⌫', shortcut: 'Delete', action: () => this.host.deleteSelection(true) },
+      );
+      return entries;
+    }
+    if (primary.kind === 'wire') {
+      const wire = document.wires[primary.id];
+      const signal = wire?.signal || '';
+      const same = signal ? document.wireOrder.filter((id) => document.wires[id]?.signal === signal) : [];
+      return [
+        properties,
+        { label: `Auto-route${many}`, icon: '⌗', disabled: locked, action: () => this.host.autoRouteSelection() },
+        { label: 'Right-angled', icon: '⌐', disabled: locked, action: () => this.setRoutePattern('orthogonal', true) },
+        { label: 'Straight', icon: '╱', disabled: locked, action: () => this.setRoutePattern('direct', true) },
+        lock,
+        { label: `Select all of ${signal || 'its signal'} (${same.length})`, icon: '⌁', disabled: same.length < 2, action: () => this.host.select(same.map((id) => ({ kind: 'wire', id }))) },
+        { label: 'Zoom to it', icon: '◎', action: () => this.host.centerOnSelection() },
+        { separator: true },
+        { label: 'Reconnect source…', icon: '⌁', disabled: ids.length > 1, action: () => void this.destinationDialog(primary.id, 'source') },
+        { label: 'Reconnect target…', icon: '⌁', disabled: ids.length > 1, action: () => void this.destinationDialog(primary.id, 'target') },
+        { label: 'Add wire label', icon: 'T', disabled: ids.length > 1, action: () => this.addLabelForWire(primary.id) },
+        { label: `Make a cable of ${ids.length === 1 ? 'it' : `these ${ids.length}`}…`, icon: '≋', action: () => this.plant.cableDialog(ids) },
+        { label: 'Assign cable core…', icon: '≋', action: () => { this.activeLeftTab = 'library'; this.updateTabButtons('[data-left-tab]', this.activeLeftTab, 'leftTab'); this.renderLeftPanel(); } },
+        bom,
+        { separator: true },
+        { label: `Delete${many || ' wire'}`, icon: '⌫', shortcut: 'Delete', action: () => this.host.deleteSelection(true) },
+      ];
+    }
+    if (primary.kind === 'port') return [
+      properties,
       { label: 'Edit component pins…', icon: '▦', action: () => this.editComponentPinsDialog(primary.id) },
-      { label: 'Add BOM assignment…', icon: '☷', action: () => this.bomDialog() },
+      { label: 'Select the component', icon: '▣', action: () => this.host.select([{ kind: 'component', id: primary.id }]) },
+      bom,
       { separator: true },
       { label: 'Delete pin and detach wires', icon: '⌫', action: () => this.deleteSelectedPort() },
-    );
-    else if (primary?.kind === 'label') entries.push(
-      { label: 'Reset automatic placement', icon: '◎', action: () => { this.host.engine.resetLabel(primary.id); } },
-      { label: 'Delete annotation', icon: '⌫', action: () => this.host.deleteSelection(true) },
-    );
-    else entries.push(
-      { label: 'Place component here', icon: '▣', action: () => { this.activateLibraryPlacement(); this.placePendingComponent(worldPoint); } },
-      { label: 'Place annotation here', icon: 'T', action: () => this.placeLabel(worldPoint) },
-      { label: 'Fit drawing', icon: '⌗', action: () => this.host.fit() },
-    );
+    ];
+    return [
+      properties,
+      { label: 'Reset automatic placement', icon: '◎', disabled: locked, action: () => { this.host.engine.resetLabel(primary.id); } },
+      lock,
+      { separator: true },
+      { label: `Delete annotation${many}`, icon: '⌫', shortcut: 'Delete', action: () => this.host.deleteSelection(true) },
+    ];
+  }
+
+  private sheetMenu(worldPoint: Point): MenuEntry[] {
+    const engine = this.host.engine;
+    const document = engine.document;
+    const hidden = document.componentOrder.filter((id) => document.components[id]?.hidden).length + document.wireOrder.filter((id) => document.wires[id]?.hidden).length;
+    return [
+      { label: 'Place component here', icon: '▣', shortcut: 'C', action: () => { this.activateLibraryPlacement(); this.placePendingComponent(worldPoint); } },
+      { label: 'Cabinet part here…', icon: '⊟', action: () => this.plant.insertDialog('terminal', worldPoint) },
+      { label: 'Place annotation here', icon: 'T', shortcut: 'L', action: () => this.placeLabel(worldPoint) },
+      { label: 'Draw a wire', icon: '⌁', shortcut: 'W', action: () => this.setTool('wire') },
+      { separator: true },
+      { label: 'Undo', icon: '↶', shortcut: 'Ctrl+Z', disabled: !engine.canUndo, action: () => this.host.undo() },
+      { label: 'Redo', icon: '↷', shortcut: 'Ctrl+Y', disabled: !engine.canRedo, action: () => this.host.redo() },
+      { label: `Select all components (${document.componentOrder.length})`, icon: '▣', disabled: !document.componentOrder.length, action: () => this.host.select(document.componentOrder.map((id) => ({ kind: 'component', id }))) },
+      { label: `Show hidden (${hidden})`, icon: '◌', disabled: !hidden, action: () => { engine.execute('Show hidden', (draft, impact) => {
+        for (const id of draft.componentOrder) if (draft.components[id]?.hidden) { draft.components[id]!.hidden = false; impact.changedComponents.push(id); }
+        for (const id of draft.wireOrder) if (draft.wires[id]?.hidden) { draft.wires[id]!.hidden = false; impact.reroutedWires.push(id); }
+      }); } },
+      { separator: true },
+      { label: 'Fit drawing', icon: '⌗', shortcut: 'F', action: () => this.host.fit() },
+      { label: document.settings.grid.visible ? 'Hide grid' : 'Show grid', icon: '#', shortcut: 'G', action: () => byId<HTMLButtonElement>('toggle-grid').click() },
+      { label: document.settings.grid.snap ? 'Disable snapping' : 'Enable snapping', icon: '⌖', action: () => byId<HTMLButtonElement>('toggle-snap').click() },
+    ];
+  }
+
+  private alignComponents(ids: string[], axis: 'x' | 'y'): void {
+    const edge = Math.min(...ids.map((id) => this.host.engine.geometries[id]?.worldBody[axis] ?? Infinity));
+    this.shiftComponents('Align components', ids, axis, (id) => edge - this.host.engine.geometries[id]!.worldBody[axis]);
+  }
+
+  /** The outermost two stay; the others get the same gap between them. */
+  private spreadComponents(ids: string[], axis: 'x' | 'y'): void {
+    const size = axis === 'x' ? 'width' : 'height';
+    const boxes = ids.map((id) => ({ id, box: this.host.engine.geometries[id]?.worldBody })).filter((item) => item.box).sort((a, b) => a.box![axis] - b.box![axis]);
+    if (boxes.length < 3) return;
+    const first = boxes[0]!.box!, last = boxes[boxes.length - 1]!.box!;
+    const gap = (last[axis] + last[size] - first[axis] - boxes.reduce((sum, item) => sum + item.box![size], 0)) / (boxes.length - 1);
+    const by = new Map<string, number>();
+    let at = first[axis];
+    for (const { id, box } of boxes) {
+      by.set(id, at - box![axis]);
+      at += box![size] + gap;
+    }
+    this.shiftComponents('Same gaps between components', ids, axis, (id) => by.get(id) || 0);
+  }
+
+  private shiftComponents(label: string, ids: string[], axis: 'x' | 'y', by: (id: string) => number): void {
+    this.host.engine.execute(label, (draft, impact) => {
+      for (const id of ids) {
+        const component = draft.components[id];
+        if (!component || component.locked || !this.host.engine.geometries[id]) continue;
+        component.position[axis] += by(id);
+        impact.changedComponents.push(id);
+      }
+    });
+  }
+
+  private closeContextMenu(): void {
+    byId('context-menu-root').replaceChildren();
+  }
+
+  private showContextMenu(x: number, y: number, entries: MenuEntry[]): void {
+    this.closeContextMenu();
+    if (!entries.length) return;
     const menu = document.createElement('div');
     menu.className = 'context-menu';
+    menu.setAttribute('role', 'menu');
+    menu.tabIndex = -1;
     for (const entry of entries) {
       if (entry.separator) {
         const separator = document.createElement('div');
@@ -3688,9 +4311,12 @@ class StudioApplication {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'menu-item';
-      button.innerHTML = `<span class="menu-item-icon">${escapeHtml(entry.icon || '')}</span><span class="menu-item-label">${escapeHtml(entry.label || '')}</span>`;
+      button.setAttribute('role', 'menuitem');
+      button.disabled = Boolean(entry.disabled);
+      button.innerHTML = `<span class="menu-item-icon">${escapeHtml(entry.icon || '')}</span><span class="menu-item-label">${escapeHtml(entry.label || '')}</span><kbd>${escapeHtml(entry.shortcut || '')}</kbd>`;
       button.addEventListener('click', () => {
-        root.replaceChildren();
+        this.closeContextMenu();
+        byId('canvas-shell').focus();
         try {
           const result = entry.action?.();
           if (result instanceof Promise) void result.catch((error) => toast('Command failed', errorMessage(error), 'error'));
@@ -3700,12 +4326,28 @@ class StudioApplication {
       });
       menu.append(button);
     }
-    const canvasRect = byId('canvas-shell').getBoundingClientRect();
-    const left = Math.max(4, Math.min(canvasRect.left + screenPoint.x, window.innerWidth - 310));
-    const top = Math.max(4, Math.min(canvasRect.top + screenPoint.y, window.innerHeight - Math.max(180, entries.length * 34)));
-    menu.style.left = `${left}px`;
-    menu.style.top = `${top}px`;
-    root.append(menu);
+    menu.addEventListener('contextmenu', (event) => event.preventDefault());
+    byId('context-menu-root').append(menu);
+    const { width, height } = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - width - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - height - 4))}px`;
+    // the press that opened it is not over yet and gives the canvas the focus
+    requestAnimationFrame(() => { if (menu.isConnected) menu.focus({ preventScroll: true }); });
+  }
+
+  /** Keys while the context menu is open; true when the menu took the key. */
+  private contextMenuKey(event: KeyboardEvent): boolean {
+    const menu = queryOptional<HTMLElement>('.context-menu', byId('context-menu-root'));
+    if (!menu) return false;
+    const buttons = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const target = { ArrowDown: at + 1, ArrowUp: at < 0 ? buttons.length - 1 : at - 1, Home: 0, End: buttons.length - 1 }[event.key];
+    if (target !== undefined) buttons[(target + buttons.length) % buttons.length]?.focus();
+    else if ((event.key === 'Enter' || event.key === ' ') && at >= 0) buttons[at]!.click();
+    else if (event.key === 'Escape' || event.key === 'Tab') { this.closeContextMenu(); byId('canvas-shell').focus(); }
+    event.preventDefault();
+    event.stopPropagation();
+    return true;
   }
 
   private addLabelForWire(wireId: string): void {
@@ -3777,7 +4419,15 @@ class StudioApplication {
   }
 
   private handleGlobalKeyDown(event: KeyboardEvent): void {
+    if (this.contextMenuKey(event)) return;
     if (isTextEntryTarget(event.target)) return;
+    if (!this.spatialMode && (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) {
+      event.preventDefault();
+      this.openContextMenuByKey();
+      return;
+    }
+    if (this.benchMode && this.benchView?.key(event)) { event.preventDefault(); return; }
+    if (this.benchMode && (event.ctrlKey || event.metaKey) && ['z', 'y'].includes(event.key.toLowerCase())) { event.preventDefault(); if (event.key.toLowerCase() === 'y' || event.shiftKey) this.host.redo(); else this.host.undo(); return; }
     const ctrl = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
     if (event.key === 'Escape' && this.cancelActiveAction()) return;

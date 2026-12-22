@@ -1,3 +1,4 @@
+import { cablingConfig, computeCabling } from '../public/js/cabling.js';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import {
@@ -348,6 +349,51 @@ function validationSummary(document) {
   return summary;
 }
 
+/** Of the file; one for each schema file. An older program must not write a newer file. */
+const PROJECT_FORMAT = schemaFiles.length;
+
+/** Between a removed sheet's name and what keeps it unique. */
+const REMOVED = ' \u2013 removed ';
+
+/** All components, pins and wires of a model's sheets, each once; where two sheets differ, the first one counts. */
+function everyEntity(documents) {
+  const all = { components: {}, componentOrder: [], wires: {}, wireOrder: [] };
+  for (const document of documents) {
+    for (const id of document.componentOrder) {
+      const component = document.components[id];
+      if (!component) continue;
+      const known = all.components[id];
+      if (!known) { all.components[id] = { ...component, ports: [...(component.ports || [])] }; all.componentOrder.push(id); continue; }
+      const ports = new Set(known.ports.map((port) => port.id));
+      known.ports.push(...(component.ports || []).filter((port) => !ports.has(port.id)));
+    }
+    for (const id of document.wireOrder) if (document.wires[id] && !all.wires[id]) { all.wires[id] = document.wires[id]; all.wireOrder.push(id); }
+  }
+  return all;
+}
+
+/** A copy whose parts, pins, wires and texts are new ones, not the same ones drawn again. */
+function withNewIds(document) {
+  const fresh = new Map();
+  const give = (id, kind) => { if (id && !fresh.has(id)) fresh.set(id, createId(kind)); };
+  for (const component of Object.values(document.components)) {
+    give(component.id, 'component');
+    for (const port of component.ports || []) give(port.id, 'port');
+    for (const bank of component.pinBanks || []) give(bank.id, 'bank');
+  }
+  for (const id of Object.keys(document.wires)) give(id, 'wire');
+  for (const id of Object.keys(document.labels)) give(id, 'label');
+  // the ids of generated pins ("1") may be ordinary words elsewhere: only the places that hold ids are changed
+  const holds = /^(id|ownerId|.*Ids?)$|Order$/;
+  const walk = (value, key, byId) => {
+    if (typeof value === 'string') return holds.test(key) && fresh.has(value) ? fresh.get(value) : value;
+    if (Array.isArray(value)) return value.map((item) => walk(item, key, false));
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [byId && fresh.has(name) ? fresh.get(name) : name, name === 'metadata' ? item : walk(item, name, ['components', 'wires', 'labels'].includes(name))]));
+  };
+  return walk(document, '', false);
+}
+
 export class ProjectDatabase {
   static create(path, options = {}) {
     ensureParent(path);
@@ -364,13 +410,29 @@ export class ProjectDatabase {
     ensureParent(path);
     const wasEmpty = !existsSync(path) || statSync(path).size === 0;
     this.database = new DatabaseSync(path);
+    try {
+      this.open(wasEmpty || options.create);
+    } catch (error) {
+      this.database.close();
+      throw error;
+    }
+  }
+
+  open(fresh) {
+    if (!fresh) {
+      let format = 0;
+      try { format = Number(this.database.prepare('PRAGMA user_version').get().user_version); }
+      catch { throw new Error('This file is not a RouteCore project, or it is damaged.'); }
+      if (format > PROJECT_FORMAT) throw new Error(`This project was written by a newer RouteCore (format ${format}; this one knows ${PROJECT_FORMAT}). It was not changed.`);
+    }
     this.database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-    if (wasEmpty || options.create) this.applyAllSchemas();
+    if (fresh) this.applyAllSchemas();
     else this.applyMissingSchemas();
-    this.database.exec('PRAGMA application_id = 1381253970; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA user_version = 4;');
+    this.database.exec(`PRAGMA application_id = 1381253970; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA user_version = ${PROJECT_FORMAT};`);
   }
 
   close() {
+    if (!this.database.isOpen) return;
     try {
       this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } finally {
@@ -541,6 +603,8 @@ export class ProjectDatabase {
         viewport: JSON.parse(row.viewport_json),
         layers: JSON.parse(row.layer_state_json),
       })),
+      removedPages: this.database.prepare('SELECT id, model_id, view_kind, name FROM canvas_page WHERE is_archived = 1 ORDER BY modified_at DESC').all()
+        .map((row) => ({ id: row.id, modelId: row.model_id, viewKind: row.view_kind, name: row.name.split(REMOVED)[0] })),
     };
   }
 
@@ -607,7 +671,8 @@ export class ProjectDatabase {
     if (!row && requestedPageId) throw new Error('The requested editor page does not exist in the selected model and view.');
     if (!row && modelId) {
       row = this.database.prepare(`
-        SELECT * FROM app_editor_document WHERE model_id = ? AND view_kind = ? ORDER BY updated_at DESC LIMIT 1
+        SELECT * FROM app_editor_document WHERE model_id = ? AND view_kind = ?
+          AND page_id NOT IN (SELECT id FROM canvas_page WHERE is_archived = 1) ORDER BY updated_at DESC LIMIT 1
       `).get(modelId, viewKind);
     }
     if (!row && requestedModelId) throw new Error('The requested editor model does not contain this view.');
@@ -628,11 +693,11 @@ export class ProjectDatabase {
     const rows = modelId
       ? this.database.prepare(`
           SELECT model_id, page_id, view_kind, content_hash, updated_at, document_json
-          FROM app_editor_document WHERE model_id = ? ORDER BY view_kind, updated_at
+          FROM app_editor_document WHERE model_id = ? AND page_id NOT IN (SELECT id FROM canvas_page WHERE is_archived = 1) ORDER BY view_kind, updated_at
         `).all(modelId)
       : this.database.prepare(`
           SELECT model_id, page_id, view_kind, content_hash, updated_at, document_json
-          FROM app_editor_document ORDER BY model_id, view_kind, updated_at
+          FROM app_editor_document WHERE page_id NOT IN (SELECT id FROM canvas_page WHERE is_archived = 1) ORDER BY model_id, view_kind, updated_at
         `).all();
     return rows.map((row) => ({
       modelId: row.model_id,
@@ -642,6 +707,137 @@ export class ProjectDatabase {
       updatedAt: row.updated_at,
       document: JSON.parse(row.document_json),
     }));
+  }
+
+  /** The sheets of one kind in their order, with their drawings. */
+  listSheets(modelId = null, viewKind = null) {
+    const state = this.getWorkspaceState();
+    return this.database.prepare(`
+      SELECT p.id, p.name, p.model_id, p.view_kind, d.document_json
+      FROM canvas_page p JOIN app_editor_document d ON d.page_id = p.id AND d.view_kind = p.view_kind
+      WHERE p.model_id = ? AND p.view_kind = ? AND p.is_archived = 0 ORDER BY p.page_order, p.created_at, p.id
+    `).all(modelId || state.activeModelId, viewKind || state.activeViewKind)
+      .map((row) => ({ id: row.id, name: row.name, modelId: row.model_id, viewKind: row.view_kind, document: JSON.parse(row.document_json) }));
+  }
+
+  inTransaction(work) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.database.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** A new sheet after the others, empty or as a copy, and opened. */
+  addSheet(input = {}) {
+    const state = this.getWorkspaceState();
+    const modelId = input.modelId || state.activeModelId;
+    const viewKind = input.viewKind || state.activeViewKind;
+    if (!['schematic', 'layout'].includes(viewKind)) throw new Error('A sheet is a schematic or a layout.');
+    const model = this.database.prepare('SELECT kind FROM design_model WHERE id = ? AND deleted_at IS NULL').get(modelId);
+    if (!model) throw new Error('The model of the new sheet does not exist.');
+    if (model.kind !== 'plan') throw new Error('An assembly is made from its plan and keeps its two sheets. Add sheets to the plan.');
+    const sheets = this.listSheets(modelId, viewKind);
+    const from = sheets.find((sheet) => sheet.id === (input.copyOf || state.activePageId)) || sheets[0];
+    const source = input.copyOf ? sheets.find((sheet) => sheet.id === input.copyOf)?.document : null;
+    if (input.copyOf && !source) throw new Error('The sheet to copy does not exist.');
+    const document = source ? withNewIds(source) : createEmptyDocument(createId('document'), structuredClone(from?.document.settings));
+    const names = this.sheetNames(modelId, viewKind);
+    let number = sheets.length + 1;
+    while (names.has(`${viewKind === 'schematic' ? 'Schematic' : 'Layout'} ${number}`)) number += 1;
+    const name = String(input.name || '').trim().slice(0, 120) || `${viewKind === 'schematic' ? 'Schematic' : 'Layout'} ${number}`;
+    if (names.has(name)) throw new Error(`There is a sheet named ${name} already.`);
+    document.metadata = { ...(document.metadata || {}), title: name, projection: viewKind, sheet: { ...(from?.document.metadata?.sheet || {}), description: '', ...(input.sheet || {}) } };
+    if (input.copyOf) { document.id = createId('document'); delete document.metadata.workbench; }
+    const id = createId(`page-${viewKind}`);
+    const now = nowIso();
+    return this.inTransaction(() => {
+      const last = this.database.prepare('SELECT MAX(page_order) AS last FROM canvas_page WHERE model_id = ? AND view_kind = ? AND is_archived = 0').get(modelId, viewKind);
+      this.database.prepare(`
+        INSERT INTO canvas_page(id, model_id, view_kind, name, page_order, width_um, height_um, orientation, viewport_json, layer_state_json, created_at, modified_at)
+        VALUES (?, ?, ?, ?, ?, 1189000, 841000, 'landscape', '{}', '{}', ?, ?)
+      `).run(id, modelId, viewKind, name, Number(last?.last ?? -1) + 1, now, now);
+      this.insertEditorDocument(modelId, id, viewKind, document, now);
+      this.setWorkspaceState({ activeModelId: modelId, activePageId: id, activeViewKind: viewKind, viewportState: {}, selectedEntities: [] });
+      return this.getWorkspace();
+    });
+  }
+
+  changeSheet(pageId, input = {}) {
+    const page = this.database.prepare('SELECT * FROM canvas_page WHERE id = ? AND is_archived = 0').get(pageId);
+    if (!page) throw new Error('This sheet does not exist.');
+    return this.inTransaction(() => {
+      if (input.name !== undefined) {
+        const name = String(input.name).trim().slice(0, 120);
+        if (!name) throw new Error('A sheet needs a name.');
+        if (name !== page.name && this.sheetNames(page.model_id, page.view_kind).has(name)) throw new Error(`There is a sheet named ${name} already.`);
+        this.database.prepare('UPDATE canvas_page SET name = ?, modified_at = ? WHERE id = ?').run(name, nowIso(), pageId);
+      }
+      if (input.move) {
+        const ids = this.listSheets(page.model_id, page.view_kind).map((sheet) => sheet.id);
+        const from = ids.indexOf(pageId);
+        const to = Math.max(0, Math.min(ids.length - 1, from + Math.trunc(Number(input.move) || 0)));
+        ids.splice(to, 0, ...ids.splice(from, 1));
+        const place = this.database.prepare('UPDATE canvas_page SET page_order = ? WHERE id = ?');
+        // the order is unique per model and view: first out of the way, then to its place
+        ids.forEach((id, index) => place.run(1_000_000 + index, id));
+        ids.forEach((id, index) => place.run(index, id));
+      }
+      return this.getWorkspace();
+    });
+  }
+
+  /** Taken out of the project's sheets; the drawing stays in the file. */
+  removeSheet(pageId) {
+    const page = this.database.prepare('SELECT * FROM canvas_page WHERE id = ? AND is_archived = 0').get(pageId);
+    if (!page) throw new Error('This sheet does not exist.');
+    const others = this.listSheets(page.model_id, page.view_kind).filter((sheet) => sheet.id !== pageId);
+    if (!others.length) throw new Error('This is the last sheet of its kind.');
+    return this.inTransaction(() => {
+      const last = this.database.prepare('SELECT MAX(page_order) AS last FROM canvas_page WHERE model_id = ? AND view_kind = ?').get(page.model_id, page.view_kind).last;
+      this.database.prepare('UPDATE canvas_page SET is_archived = 1, page_order = ?, name = ?, modified_at = ? WHERE id = ?')
+        .run(Math.max(2_000_000, last + 1), `${page.name}${REMOVED}${createId('r').slice(-8)}`, nowIso(), pageId);
+      if (this.getWorkspaceState().activePageId === pageId) this.setWorkspaceState({ activeModelId: page.model_id, activePageId: others[0].id, activeViewKind: page.view_kind, viewportState: {}, selectedEntities: [] });
+      this.rebuildNormalizedModel(page.model_id);
+      return this.getWorkspace();
+    });
+  }
+
+  restoreSheet(pageId) {
+    const page = this.database.prepare('SELECT * FROM canvas_page WHERE id = ? AND is_archived = 1').get(pageId);
+    if (!page) throw new Error('There is no such removed sheet.');
+    const names = this.sheetNames(page.model_id, page.view_kind);
+    const plain = page.name.split(REMOVED)[0];
+    let name = plain;
+    for (let number = 2; names.has(name); number += 1) name = `${plain} (${number})`;
+    return this.inTransaction(() => {
+      const last = this.database.prepare('SELECT MAX(page_order) AS last FROM canvas_page WHERE model_id = ? AND view_kind = ? AND is_archived = 0').get(page.model_id, page.view_kind).last;
+      this.database.prepare('UPDATE canvas_page SET is_archived = 0, page_order = ?, name = ?, modified_at = ? WHERE id = ?').run(Number(last ?? -1) + 1, name, nowIso(), pageId);
+      this.setWorkspaceState({ activeModelId: page.model_id, activePageId: pageId, activeViewKind: page.view_kind, viewportState: {}, selectedEntities: [] });
+      this.rebuildNormalizedModel(page.model_id);
+      return this.getWorkspace();
+    });
+  }
+
+  sheetNames(modelId, viewKind) {
+    return new Set(this.database.prepare('SELECT name FROM canvas_page WHERE model_id = ? AND view_kind = ?').all(modelId, viewKind).map((row) => row.name));
+  }
+
+  /** Several drawings changed as one step; the sheet on the screen stays. */
+  saveSheets(sheets, reason) {
+    const state = this.getWorkspaceState();
+    return this.inTransaction(() => {
+      for (const sheet of sheets) {
+        sheet.document.revision = (Number(sheet.document.revision) || 0) + 1;
+        this.saveEditorDocumentInTransaction({ modelId: sheet.modelId, pageId: sheet.id, viewKind: sheet.viewKind, document: sheet.document, reason });
+      }
+      this.setWorkspaceState(state);
+      return this.getWorkspace();
+    });
   }
 
   getCommandLog(limit = 100, modelId = null) {
@@ -737,6 +933,14 @@ export class ProjectDatabase {
   }
 
   saveEditorDocumentInTransaction(input) {
+    if (input.baseContentHash) {
+      // Another window or program saved in the meantime: writing this would silently drop its work.
+      const row = this.database.prepare('SELECT content_hash FROM app_editor_document WHERE page_id = ? AND view_kind = ?')
+        .get(input.pageId || this.getWorkspaceState().activePageId, input.viewKind || this.getWorkspaceState().activeViewKind);
+      if (row && row.content_hash !== input.baseContentHash) {
+        throw Object.assign(new Error('This drawing was changed in another window or program since it was loaded here.'), { code: 'STALE' });
+      }
+    }
     const parsed = parseDocument(JSON.stringify(input.document));
     const modelId = input.modelId || this.getWorkspaceState().activeModelId;
     const pageId = input.pageId || this.getWorkspaceState().activePageId;
@@ -844,12 +1048,12 @@ export class ProjectDatabase {
   rebuildNormalizedModel(modelId) {
     const rows = this.database.prepare(`
       SELECT model_id, page_id, view_kind, document_json
-      FROM app_editor_document WHERE model_id = ?
+      FROM app_editor_document WHERE model_id = ? AND page_id NOT IN (SELECT id FROM canvas_page WHERE is_archived = 1)
       ORDER BY CASE view_kind WHEN 'layout' THEN 0 ELSE 1 END, updated_at DESC
     `).all(modelId);
     if (!rows.length) return;
     const documents = rows.map((row) => ({ ...row, document: JSON.parse(row.document_json) }));
-    const engineering = documents[0].document;
+    const engineering = everyEntity(documents.map((row) => row.document));
     const now = nowIso();
 
     this.database.prepare('DELETE FROM editor_label WHERE model_id = ?').run(modelId);
@@ -875,13 +1079,19 @@ export class ProjectDatabase {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    // the table wants every name once; a device drawn in parts, or a name given twice by mistake, still has to be saved
+    const names = new Set();
     for (const componentId of engineering.componentOrder) {
       const component = engineering.components[componentId];
       if (!component) continue;
+      const plain = component.designator || component.id;
+      let designator = plain;
+      for (let number = 2; names.has(designator); number += 1) designator = `${plain} #${number}`;
+      names.add(designator);
       componentStatement.run(
         component.id,
         modelId,
-        component.designator || component.id,
+        designator,
         component.labels?.title || component.designator || component.id,
         component.kind || 'custom',
         componentKind(component.kind),
@@ -2140,6 +2350,11 @@ export class ProjectDatabase {
     return this.getProjectSetting(key, null);
   }
 
+  /** Lengths, temperatures and limits of the wiring; the length step is the formboard's. */
+  getCablingConfig() {
+    return cablingConfig({ ...(this.getProjectSetting('cabling', {}) || {}), setLengthStepMm: this.getFormboardConfig().setLengthStepMm });
+  }
+
   getFormboardConfig() {
     const defaults = {
       rows: 1,
@@ -2159,20 +2374,22 @@ export class ProjectDatabase {
     const editor = this.loadEditorDocument({ modelId: selectedModelId, viewKind: 'layout' });
     const document = editor.document;
     const config = this.getFormboardConfig();
-    const step = Math.max(1, Number(config.setLengthStepMm) || 10);
-    const setLength = (lengthMm) => Math.ceil(lengthMm / step) * step;
     // Persisted documents may predate the last routing pass; derive routed
     // geometry the same way the canvas and SVG export do so lengths are live.
     const scene = deriveEditorScene(document, { autoRoute: true });
     const routedWires = scene.document.wires;
+    const cabling = this.getCablingConfig();
+    const measured = new Map(computeCabling(scene.document, cabling).conductors.map((entry) => [entry.wireId, entry]));
     const endpoint = (value) => value.kind === 'port'
       ? `${document.components[value.componentId]?.designator || value.componentId}.${document.components[value.componentId]?.ports.find((port) => port.id === value.portId)?.label || value.portId}`
       : value.kind === 'off-page' ? `off-page:${value.reference || ''}` : value.kind;
     const wires = document.wireOrder.map((id) => {
       const wire = routedWires[id] || document.wires[id];
       const lengthMm = Number(wire.route?.length || 0);
-      const setLengthMm = setLength(lengthMm);
-      const deltaPpm = setLengthMm > 0 ? (setLengthMm - lengthMm) / setLengthMm * 1000000 : 0;
+      const length = measured.get(id);
+      const setLengthMm = length?.cutLengthMm || 0;
+      // on a 1:1 board the drawn run has to be as long as the wire
+      const deltaPpm = setLengthMm > 0 ? Math.abs(setLengthMm - lengthMm) / setLengthMm * 1000000 : 0;
       const status = lengthMm <= 0 ? 'unrouted' : deltaPpm <= config.tolerancePpm ? 'to-scale' : 'not-to-scale';
       return {
         wireId: id,
@@ -2182,6 +2399,7 @@ export class ProjectDatabase {
         to: endpoint(wire.target),
         routedLengthMm: Math.round(lengthMm * 100) / 100,
         setLengthMm,
+        lengthFrom: length?.lengthFrom || 'none',
         bendCount: wire.route?.bends ?? 0,
         minimumBendRadiusMm: Math.max(Number(config.bendRadiusMm) || 0, Number(wire.routing?.requestedRadius) || 0),
         points: (wire.route?.points || []).map((point) => ({ x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 })),

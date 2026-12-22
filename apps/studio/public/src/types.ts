@@ -113,6 +113,7 @@ export interface WorkspacePayload {
   meta: ProjectMeta;
   models: ModelSummary[];
   pages: PageSummary[];
+  removedPages?: Array<{ id: string; modelId: string; viewKind: ViewKind; name: string }>;
   workspace: WorkspaceState;
   editor: EditorEnvelope;
   bom: BomItem[];
@@ -261,6 +262,8 @@ export interface IntegrityResult {
 }
 
 export interface EditorCallbacks {
+  /** A note under a part was clicked. */
+  onNote?(componentId: string, index: number): void;
   onDocumentChanged(document: EditorDocument, reason: string): void;
   onSelectionChanged(selection: SelectionState): void;
   onValidationChanged(): void;
@@ -307,6 +310,7 @@ export interface FormboardData {
 }
 
 export interface ProjectSettings {
+  cabling: Record<string, unknown> | null;
   formboard: FormboardConfig;
   designation: Record<string, unknown> | null;
   manufacturing: Record<string, unknown> | null;

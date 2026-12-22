@@ -40,13 +40,14 @@ export class ProjectService {
 
   createProject(input = {}) {
     const path = normalizeProjectPath(input.path, input.name || 'Untitled Harness');
-    this.project?.close();
-    this.project = ProjectDatabase.create(path, {
+    const created = ProjectDatabase.create(path, {      // the open project stays when this fails
       name: input.name || 'Untitled Harness',
       description: input.description || '',
       organization: input.organization || '',
       template: input.template || 'blank',
     });
+    this.project?.close();
+    this.project = created;
     const meta = this.project.getMeta();
     this.appDatabase.recordRecentProject(meta, path);
     return this.project.getWorkspace();
@@ -75,8 +76,9 @@ export class ProjectService {
   openProject(path) {
     const normalized = normalizeProjectPath(path);
     if (!existsSync(normalized)) throw new Error(`Project file does not exist: ${normalized}`);
+    const opened = new ProjectDatabase(normalized);        // throws before the open project is given up
     this.project?.close();
-    this.project = new ProjectDatabase(normalized);
+    this.project = opened;
     const meta = this.project.getMeta();
     this.appDatabase.recordRecentProject(meta, normalized);
     return this.project.getWorkspace();

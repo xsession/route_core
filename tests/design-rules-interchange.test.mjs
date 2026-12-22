@@ -109,7 +109,7 @@ test('a clean two-connector cable passes', (t) => {
   t.after(() => project.close());
   const report = validateProject(project);
   assert.equal(report.passed, true, JSON.stringify(report.findings.filter((finding) => finding.severity === 'error')));
-  assert.deepEqual(report.findings.filter((finding) => finding.group !== 'geometry').map((finding) => finding.ruleId), ['RC-BOM-001', 'RC-BOM-001']);
+  assert.deepEqual(report.findings.filter((finding) => finding.group !== 'geometry').map((finding) => finding.ruleId), ['RC-BOM-001', 'RC-BOM-001', 'RC-CAB-001', 'RC-CAB-007']);
 });
 
 test('every export format produces output, and the new tables hold the model', (t) => {
@@ -141,7 +141,7 @@ test('every export format produces output, and the new tables hold the model', (
   const workbook = unzip(generateExport(project, 'workbook-xlsx').body);
   assert.ok(workbook.has('[Content_Types].xml') && workbook.has('xl/workbook.xml') && workbook.has('xl/styles.xml'));
   const sheetNames = [...workbook.get('xl/workbook.xml').matchAll(/<sheet name="([^"]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(sheetNames, ['BOM', 'Connection Table', 'Wire List', 'Cut List', 'Termination Schedule', 'Pinout', 'Net Table', 'Continuity', 'Tools', 'Validation', 'Revision Summary']);
+  assert.deepEqual(sheetNames, ['BOM', 'Connection Table', 'Wire List', 'Cut List', 'Termination Schedule', 'Pinout', 'Net Table', 'Cabling', 'Wire Labels', 'Harness Test', 'Continuity', 'Tools', 'Validation', 'Revision Summary']);
   assert.match(workbook.get('xl/worksheets/sheet3.xml'), /<t xml:space="preserve">Wire ID<\/t>/);
   assert.match(workbook.get('xl/worksheets/sheet3.xml'), /<c r="A2"><v>1<\/v><\/c>/, 'numbers are numeric cells');
 });

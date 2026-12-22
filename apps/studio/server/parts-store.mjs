@@ -10,6 +10,7 @@
 // origin is replaced as a whole when its tool sends it again, so the Lab's lines and the harness's lines of one
 // assembly live side by side. Lines and parts carry links (`{label, app, ...}`) back to where they come from:
 // app "embeddyn" (ws, node, board, display, project) or app "routecore" (project, select).
+import { CABLING_DEFAULTS, computeCabling } from '../public/js/cabling.js';
 import { catalogueParts, CATALOGUE_SOURCE } from './catalogue.mjs';
 import { createId, nowIso } from './util.mjs';
 
@@ -262,7 +263,7 @@ export class PartsStore {
  * (from the catalogue), and the wire by length, added up per wire part. The parts not in the store are added (source
  * "harness"). `project` names the .routecore file for the links back.
  */
-export function harnessBomLines(document, store, { project = '' } = {}) {
+export function harnessBomLines(document, store, { project = '', cabling = undefined } = {}) {
   const lines = [];
   const parts = [];
   const partFor = (manufacturer, mpn, description, kind) => {
@@ -272,6 +273,8 @@ export function harnessBomLines(document, store, { project = '' } = {}) {
     parts.push(part);
     return part.id;
   };
+  // the length that is cut, as in the cut list; without settings the entered or drawn length itself
+  const cut = new Map(computeCabling(document, cabling || { ...CABLING_DEFAULTS, setLengthStepMm: 1 }).conductors.map((entry) => [entry.wireId, entry.cutLengthMm]));
   const wiredPins = new Map();
   for (const wireId of document.wireOrder || []) {
     const wire = document.wires[wireId];
@@ -304,12 +307,7 @@ export function harnessBomLines(document, store, { project = '' } = {}) {
     const wire = document.wires[wireId];
     if (!wire) continue;
     const meta = wire.metadata || {};
-    let length = Number(meta.lengthMm);
-    if (!Number.isFinite(length) || length <= 0) {
-      const points = wire.route?.points || [];
-      length = 0;
-      for (let i = 1; i < points.length; i += 1) length += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
-    }
+    const length = cut.get(wireId) || 0;
     const partId = meta.partId && store.getPart(meta.partId) ? store.getPart(meta.partId).id
       : meta.mpn ? partFor(meta.manufacturer || '', meta.mpn, meta.description || 'wire', 'wire')
         : partFor('', 'WIRE (not chosen)', 'wire whose part is not chosen yet', 'wire');

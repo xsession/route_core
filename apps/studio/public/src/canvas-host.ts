@@ -21,9 +21,11 @@ import {
   type WireEdge,
 } from '../vendor/editor-core/index.js';
 import { clamp, isTextEntryTarget } from './dom.js';
+import { isPlantSheet, wireText } from './plant.js';
 import type { EditorCallbacks, EditorTool } from './types.js';
 
 const EMPTY_OVERLAY: SvgInteractionOverlay = {};
+const DRAG_FROM_PX = 4;
 
 function escapeXmlAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -68,6 +70,8 @@ export class CanvasHost {
   private overlay: SvgInteractionOverlay = EMPTY_OVERLAY;
   private drawingElements: DrawingElement[] = [];
   private harnessViewValue = false;
+  /** What stands under a part: the sheets of its other parts. */
+  private notes: Record<string, { text: string }> = {};
   private toolValue: EditorTool = 'select';
   private dark = true;
   private pointerCapture: number | null = null;
@@ -77,6 +81,11 @@ export class CanvasHost {
   private showDiagnostics = true;
   private lastScreenPoint: Point = { x: 0, y: 0 };
   private suppressNextClick = false;
+  private panFrom: Point | null = null;
+  private frame = 0;
+  private stale = false;
+  private pressedAt: Point | null = null;
+  private pendingMove: PointerEvent | null = null;
   private readonly resizeObserver: ResizeObserver;
 
   public constructor(
@@ -177,6 +186,16 @@ export class CanvasHost {
   public setShowDiagnostics(value: boolean): void {
     this.showDiagnostics = value;
     this.render();
+  }
+
+  public setNotes(notes: Record<string, { text: string }>): void {
+    this.notes = notes;
+    this.render();
+  }
+
+  public middle(): Point {
+    const { width, height } = this.viewportValue.state;
+    return this.viewportValue.screenToWorld({ x: width / 2, y: height / 2 });
   }
 
   public setDrawingElements(elements: readonly DrawingElement[] = []): void {
@@ -316,7 +335,40 @@ export class CanvasHost {
     this.render();
   }
 
+  /** Asks for the drawing to follow; however often in one screen frame, it is drawn once. */
   public render(): void {
+    this.stale = true;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (!this.frame) this.frame = requestAnimationFrame(() => {
+      this.takeMove();                      // what it changes is drawn in this same frame
+      this.frame = 0;
+      if (this.stale) this.paint();
+    });
+  }
+
+  /** The newest pointer position since the last frame; the ones between would never be seen. */
+  private takeMove(): void {
+    const event = this.pendingMove;
+    this.pendingMove = null;
+    if (!event || !this.inputEnabled) return;
+    this.lastScreenPoint = this.eventScreenPoint(event);
+    const pointer = this.pointerEvent(event);
+    this.coordinates.textContent = `X ${pointer.point.x.toFixed(1)}   Y ${pointer.point.y.toFixed(1)}`;
+    this.callbacks.onCoordinates(pointer.point);
+    // a click with an unsteady hand selects a part, it does not move it
+    if (this.pressedAt) {
+      if (Math.hypot(this.lastScreenPoint.x - this.pressedAt.x, this.lastScreenPoint.y - this.pressedAt.y) < DRAG_FROM_PX) return;
+      this.pressedAt = null;
+    }
+    if (this.toolValue === 'pan') pointer.modifiers.space = true;
+    this.interaction.pointerMove(pointer);
+  }
+
+  private paint(): void {
+    this.stale = false;
     const document = this.engineValue.document as EditorDocument;
     const options: Partial<RenderOptions> = {
       viewport: viewportWorldRect(this.viewportValue.state),
@@ -332,12 +384,14 @@ export class CanvasHost {
       geometries: this.engineValue.geometries as Record<string, never>,
       labelPlacements: [...this.engineValue.labelPlacements],
       selection: this.engineValue.selection,
-      theme: this.dark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME,
+      // a white core has to be seen on the light sheet too
+      theme: this.dark ? DEFAULT_DARK_THEME : { ...DEFAULT_LIGHT_THEME, wireOutline: '#94a3b8' },
       options,
       overlay: this.overlay,
       drawingElements: this.drawingElements,
     });
     this.applyLoomLayer(document);
+    this.applyNotes(document);
     this.shell.style.background = this.dark ? DEFAULT_DARK_THEME.background : DEFAULT_LIGHT_THEME.background;
     this.emptyState.hidden = document.componentOrder.length > 0 || document.wireOrder.length > 0 || document.labelOrder.length > 0;
   }
@@ -389,9 +443,47 @@ export class CanvasHost {
     else svg.append(layer);
   }
 
+  private applyNotes(doc: EditorDocument): void {
+    const root = this.canvas.querySelector('#editor-core-wire-layer')?.parentNode || this.canvas.querySelector('svg');
+    if (!root) return;
+    if (isPlantSheet(doc)) for (const id of doc.wireOrder) {
+      const words = doc.wires[id] && wireText(doc.wires[id]!);
+      if (!words) continue;
+      const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      text.setAttribute('class', 'wire-number');
+      text.setAttribute('x', String(words.x));
+      text.setAttribute('y', String(words.y));
+      text.setAttribute('dy', '-5');
+      text.setAttribute('text-anchor', 'middle');
+      if (words.upright) text.setAttribute('transform', `rotate(-90 ${words.x} ${words.y})`);
+      text.textContent = words.text;
+      root.appendChild(text);
+    }
+    for (const [id, note] of Object.entries(this.notes)) {
+      const box = this.engineValue.geometries[id]?.worldBody;
+      if (!box || !doc.components[id] || doc.components[id]!.hidden) continue;
+      const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      text.setAttribute('class', 'plant-note');
+      text.setAttribute('x', String(box.x));
+      text.setAttribute('y', String(box.y + box.height + 13));
+      text.setAttribute('fill', this.dark ? '#93c5fd' : '#1d4ed8');
+      // one piece per place it points to
+      note.text.split(' · ').forEach((piece, index) => {
+        const span = document.createElementNS('http://www.w3.org/2000/svg', 'tspan');
+        span.dataset.note = id;
+        span.dataset.at = String(index);
+        span.textContent = piece;
+        if (index) { span.setAttribute('x', String(box.x)); span.setAttribute('dy', '12'); }
+        text.append(span);
+      });
+      root.appendChild(text);
+    }
+  }
+
   private createInteraction(): EditorInteractionController {
     const interaction = new EditorInteractionController(this.engineValue, {
-      zoom: () => this.viewportValue.state.zoom,
+      // hit tests take the zoom as it is; a dragged part snaps within 4 px instead of 8, or it sticks to every line it passes
+      zoom: () => this.viewportValue.state.zoom * (this.interaction?.state.kind === 'drag-components' ? 2 : 1),
       enableTouchPan: true,
     });
     interaction.on('snapGuidesChanged', ({ guides }) => {
@@ -414,8 +506,12 @@ export class CanvasHost {
       this.connectionHint.className = `connection-hint${value.valid ? ' valid' : value.source ? ' invalid' : ''}`;
       this.render();
     });
-    interaction.on('panRequested', ({ delta }) => {
-      this.viewportValue.pan({ x: delta.x * this.viewportValue.state.zoom, y: delta.y * this.viewportValue.state.zoom });
+    // The controller's delta is in drawing units under a view that this very pan moves, so it takes back part of the
+    // step before: the drawing jumped between two places. The way of the pointer on the screen is what counts.
+    interaction.on('panRequested', () => {
+      const from = this.panFrom || this.lastScreenPoint;
+      this.viewportValue.pan({ x: this.lastScreenPoint.x - from.x, y: this.lastScreenPoint.y - from.y });
+      this.panFrom = { ...this.lastScreenPoint };
       this.suppressNextClick = true;
       this.render();
       this.emitViewport();
@@ -451,8 +547,14 @@ export class CanvasHost {
   }
 
   private bindDomEvents(): void {
+    // the middle button pans: keep the browser's own scrolling (and pasting, on Linux) with that button out of it
+    for (const name of ['mousedown', 'auxclick'] as const) {
+      this.shell.addEventListener(name, (event) => { if (event.button === 1 && this.inputEnabled) event.preventDefault(); });
+    }
     this.shell.addEventListener('pointerdown', (event) => {
       if (!this.inputEnabled) return;
+      const note = event.button === 0 ? (event.target as Element).closest<SVGElement>('[data-note]')?.dataset : undefined;
+      if (note?.note) { event.preventDefault(); this.callbacks.onNote?.(note.note, Number(note.at)); return; }
       // Right-click cancels an in-progress wire preview before the gesture
       // reaches the interaction controller (it would otherwise open a menu).
       if (event.button === 2 && this.toolValue === 'wire' && this.engineValue.isPreviewActive) {
@@ -460,8 +562,11 @@ export class CanvasHost {
         this.callbacks.onStatus('Cancelled wire drawing — press W to try again.');
         return;
       }
+      this.takeMove();
       this.shell.focus();
       this.lastScreenPoint = this.eventScreenPoint(event);
+      this.panFrom = { ...this.lastScreenPoint };
+      this.pressedAt = { ...this.lastScreenPoint };
       const pointerEvent = this.pointerEvent(event);
       if (event.button === 0 && this.toolValue === 'component') {
         event.preventDefault();
@@ -480,24 +585,28 @@ export class CanvasHost {
     });
     this.shell.addEventListener('pointermove', (event) => {
       if (!this.inputEnabled) return;
-      this.lastScreenPoint = this.eventScreenPoint(event);
-      const pointer = this.pointerEvent(event);
-      this.coordinates.textContent = `X ${pointer.point.x.toFixed(1)}   Y ${pointer.point.y.toFixed(1)}`;
-      this.callbacks.onCoordinates(pointer.point);
-      if (this.toolValue === 'pan') pointer.modifiers.space = true;
-      this.interaction.pointerMove(pointer);
+      if (this.pointerCapture !== null && event.pointerId !== this.pointerCapture) return;
+      this.pendingMove = event;
+      this.schedule();
     });
     this.shell.addEventListener('pointerup', (event) => {
       if (!this.inputEnabled) return;
+      this.pendingMove = event;           // where it was let go counts, too
+      this.takeMove();
       const pointer = this.pointerEvent(event);
       if (this.toolValue === 'pan') pointer.modifiers.space = true;
-      this.interaction.pointerUp(pointer);
+      // a click, not a drag: committing it would leave an undo step and a save that change nothing
+      if (this.pressedAt && this.interaction.state.kind.startsWith('drag-')) this.interaction.pointerCancel(event.pointerId);
+      else this.interaction.pointerUp(pointer);
       if (this.pointerCapture === event.pointerId && this.shell.hasPointerCapture(event.pointerId)) this.shell.releasePointerCapture(event.pointerId);
+      this.pressedAt = null;
       this.pointerCapture = null;
       this.suppressNextClick = false;
     });
     this.shell.addEventListener('pointercancel', (event) => {
       if (!this.inputEnabled) return;
+      this.pendingMove = null;
+      this.pressedAt = null;
       this.interaction.pointerCancel(event.pointerId);
       this.pointerCapture = null;
     });

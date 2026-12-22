@@ -190,6 +190,10 @@ a part number shows its record (mates, contacts, datasheet, use), and `metadata.
 the studio posts `{type: "routecore:link", link}` to its parent; alone, it opens the link's `href`. A host selects
 with `?select=component:ID` or `postMessage({type: "embeddyn:select", select: "wire:W3"})`.
 
+**Reading data sheets**: `POST /api/parts/read` takes a PDF and answers with the parts found in it, each value with its
+source, without storing anything; `PUT /api/parts` stores the ones that were checked. `GET /api/parts/picture` draws a part
+from its sizes. The reader is `part-document.mjs` (text by `pdf-text.mjs`), the sizes are in `part-sizes.mjs`.
+
 ## 7. Still open against the specification
 
 - **Section 15:** PNG and multi-page drawing PDF; BOM, cut list and wire list as PDF; splice, bundle and covering

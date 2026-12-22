@@ -34,6 +34,8 @@ function wireMetadata(item) {
   if (part.description) meta.description = text(part.description);
   if (Number(item.length_mm) > 0) meta.lengthMm = Number(item.length_mm);
   if (item.gauge_awg) meta.gaugeAwg = Number(item.gauge_awg);
+  for (const [key, name] of [['size_mm2', 'sizeMm2'], ['current_a', 'currentA'], ['voltage_v', 'voltageV'], ['fuse_a', 'fuseA']]) if (Number(item[key]) > 0) meta[name] = Number(item[key]);
+  if (item.bundle) meta.bundle = text(item.bundle);
   if (links(item.links).length) meta.links = links(item.links);
   return Object.keys(meta).length ? meta : null;
 }

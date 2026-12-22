@@ -58,7 +58,7 @@ export class ModalManager {
               <div id="active-modal-title" class="modal-title">${escapeHtml(options.title)}</div>
               ${options.subtitle ? `<div class="modal-subtitle">${escapeHtml(options.subtitle)}</div>` : ''}
             </div>
-            <button class="modal-close" data-modal-close aria-label="Close">×</button>
+            ${dismissible ? '<button class="modal-close" data-modal-close aria-label="Close">×</button>' : ''}
           </header>
           <div class="modal-body"></div>
           <div class="modal-error" hidden></div>

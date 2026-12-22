@@ -119,6 +119,7 @@
           </div>
           <section id="canvas-shell" class="canvas-shell" tabindex="0" aria-label="Harness CAD editor canvas">
             <div id="spatial-host" class="spatial-host" hidden></div>
+            <div id="bench-host" class="spatial-host bench-host" hidden></div>
             <div id="canvas" class="canvas"></div>
             <div id="canvas-empty" class="canvas-empty" hidden>
               <div class="empty-symbol">▣─⌁─▣</div>
@@ -134,6 +135,8 @@
           <div class="bottom-tabs">
             <button class="bottom-tab active" data-bottom-tab="problems">Problems <span id="problem-count" class="badge">0</span></button>
             <button class="bottom-tab" data-bottom-tab="nets">Connectivity</button>
+            <button class="bottom-tab" data-bottom-tab="cabling" title="Wire sizes, lengths, currents, voltage drop and bundles">Cabling</button>
+            <button class="bottom-tab" data-bottom-tab="lists" title="Lists, cross-references and checks over all sheets">Lists</button>
             <button class="bottom-tab" data-bottom-tab="history">History</button>
             <button class="bottom-tab" data-bottom-tab="output">Output</button>
             <div class="bottom-spacer"></div>

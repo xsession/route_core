@@ -3,13 +3,18 @@ import {
   deriveEditorScene,
   renderEditorSvg,
 } from '../../../packages/harness-editor-core/dist/index.js';
+import { computeCabling, sizeText } from '../public/js/cabling.js';
 import { buildFormboardPdf } from './pdf.mjs';
 import { deriveNets, validateProject } from './design-rules.mjs';
 import { WIREVIZ_CODES, parseCsv } from './importers.mjs';
+import { plantOf, tagOf } from '../public/js/plant.js';
+import { plantBook, readPlant } from './plant.mjs';
 import { buildWorkbook } from './xlsx.mjs';
 
 function csvCell(value) {
-  const text = value == null ? '' : String(value);
+  let text = value == null ? '' : String(value);
+  // a spreadsheet would run "=1+1" as a formula; signal names such as +24V and -12V stay as they are
+  if (/^[=@\t]|^[+-].*[(|!]/.test(text)) text = `'${text}`;
   if (/[",\n\r]/.test(text)) return `"${text.replaceAll('"', '""')}"`;
   return text;
 }
@@ -41,12 +46,34 @@ function wireLength(wire) {
   return length;
 }
 
-function autoBomRows(document, explicitItems) {
+/** The parts and wires of all sheets of one kind, for what is bought once for the whole set. */
+function allSheets(project, editor) {
+  const sheets = project.listSheets(editor.modelId, editor.viewKind);
+  if (sheets.length < 2) return editor.document;
+  const all = { ...editor.document, components: {}, componentOrder: [], wires: {}, wireOrder: [], tags: {} };
+  for (const { document } of sheets) {
+    for (const id of document.componentOrder) if (document.components[id] && !all.components[id]) { all.components[id] = document.components[id]; all.componentOrder.push(id); all.tags[id] = tagOf(document.components[id], document); }
+    for (const id of document.wireOrder) if (document.wires[id] && !all.wires[id]) { all.wires[id] = document.wires[id]; all.wireOrder.push(id); }
+  }
+  return all;
+}
+
+function autoBomRows(document, explicitItems, cabling) {
+  const cut = new Map(computeCabling(document, cabling).conductors.map((entry) => [entry.wireId, entry]));
   const assigned = new Map(explicitItems.map((item) => [`${item.entityKind}:${item.entityId}:${item.role}`, item]));
   const rows = [];
+  const counted = new Set();
   for (const componentId of document.componentOrder) {
     const component = document.components[componentId];
     if (!component) continue;
+    // a contact comes with its relay; a strip or card drawn in pieces is one
+    const { role } = plantOf(component);
+    if (role === 'part' || role === 'link') continue;
+    if (role === 'terminal' || role === 'plc') {
+      const tag = document.tags?.[componentId] || tagOf(component, document);
+      if (counted.has(tag)) continue;
+      counted.add(tag);
+    }
     const item = assigned.get(`component:${componentId}:primary`);
     rows.push({
       item: rows.length + 1,
@@ -71,10 +98,10 @@ function autoBomRows(document, explicitItems) {
       entityKind: 'conductor',
       entityId: wireId,
       designator: wireId,
-      manufacturer: item?.manufacturer || '',
-      partNumber: item?.partNumber || '',
-      description: item?.description || `${wire.label || wire.signal || wireId} wire`,
-      quantity: item?.quantity ?? Number(wireLength(wire).toFixed(2)),
+      manufacturer: item?.manufacturer || wire.metadata?.manufacturer || '',
+      partNumber: item?.partNumber || wire.metadata?.mpn || '',
+      description: item?.description || [`${wire.label || wire.signal || wireId} wire`, sizeText(cut.get(wireId)?.sizeMm2)].filter(Boolean).join(', '),
+      quantity: item?.quantity ?? cut.get(wireId)?.cutLengthMm ?? 0,
       unit: item?.unit || 'mm',
       supplier: item?.supplier || '',
       notes: item?.notes || '',
@@ -100,6 +127,8 @@ function autoBomRows(document, explicitItems) {
   return rows;
 }
 
+const PLANT_LISTS = [['devices', 'Device list'], ['parts', 'Parts list'], ['connections', 'Connection list'], ['potentials', 'Potentials'], ['terminals', 'Terminal diagram'], ['cables', 'Cable overview'], ['cores', 'Cable diagram'], ['plc', 'PLC inputs and outputs'], ['cross', 'Cross-references'], ['checks', 'Drawing set checks']];
+
 export function availableExports() {
   return [
     { id: 'editor-json', label: 'Editor document JSON', extension: 'json', mediaType: 'application/json' },
@@ -119,6 +148,11 @@ export function availableExports() {
     { id: 'net-table-csv', label: 'Net table CSV (transitive continuity)', extension: 'csv', mediaType: 'text/csv' },
     { id: 'validation-csv', label: 'Design-rule findings CSV', extension: 'csv', mediaType: 'text/csv' },
     { id: 'validation-json', label: 'Design-rule findings JSON', extension: 'json', mediaType: 'application/json' },
+    { id: 'cabling-csv', label: 'Cabling table CSV (sizes, load, voltage drop, bundles)', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'wire-labels-csv', label: 'Wire labels CSV (one row per wire end)', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'harness-test-csv', label: 'Harness test program CSV (continuity and isolation)', extension: 'csv', mediaType: 'text/csv' },
+    { id: 'plant-book-html', label: 'Drawing set HTML (all sheets with title block, and all lists; print it as PDF)', extension: 'html', mediaType: 'text/html' },
+    ...PLANT_LISTS.map(([id, label]) => ({ id: `plant-${id}-csv`, label: `${label} CSV (all sheets)`, extension: 'csv', mediaType: 'text/csv' })),
     { id: 'bom-json', label: 'Bill of materials JSON', extension: 'json', mediaType: 'application/json' },
     { id: 'cut-list-json', label: 'Wire cut list JSON', extension: 'json', mediaType: 'application/json' },
     { id: 'workbook-xlsx', label: 'Manufacturing workbook XLSX (all tables)', extension: 'xlsx', mediaType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
@@ -155,7 +189,7 @@ export function generateExport(project, format, options = {}) {
       partConfigurations: project.listPartConfigurations(),
       toolFixtures: project.listToolFixtures(),
       formboard: { config: project.getFormboardConfig() },
-      projectSettings: ['formboard', 'designation', 'manufacturing'].map((key) => ({ key, value: project.getProjectSetting(key, null) })),
+      projectSettings: ['formboard', 'designation', 'manufacturing', 'cabling', 'designRules'].map((key) => ({ key, value: project.getProjectSetting(key, null) })),
       revisions: project.listRevisions(),
       commandLog: project.getCommandLog(250),
     };
@@ -191,7 +225,7 @@ export function generateExport(project, format, options = {}) {
   }
 
   if (format === 'bom-csv') {
-    const rows = autoBomRows(document, project.listBomItems(editor.modelId));
+    const rows = autoBomRows(allSheets(project, editor), project.listBomItems(editor.modelId), project.getCablingConfig());
     return {
       filename: `${safeName}-bom.csv`,
       mediaType: 'text/csv; charset=utf-8',
@@ -237,7 +271,9 @@ export function generateExport(project, format, options = {}) {
   }
 
   if (format === 'connection-table-csv') {
-    const destination = (componentId, portId) => {
+    // every conductor of a pin gets a row; a pin without one stays in the table
+    const destinations = (componentId, portId) => {
+      const found = [];
       for (const wireId of document.wireOrder) {
         const wire = document.wires[wireId];
         const at = (endpoint) => endpoint.kind === 'port' && endpoint.componentId === componentId && endpoint.portId === portId;
@@ -245,23 +281,16 @@ export function generateExport(project, format, options = {}) {
           const other = at(wire.source) ? wire.target : wire.source;
           if (other.kind === 'port') {
             const component = document.components[other.componentId];
-            return `${component?.designator || other.componentId}.${component?.ports.find((port) => port.id === other.portId)?.label || other.portId}`;
-          }
-          return other.kind;
+            found.push([`${component?.designator || other.componentId}.${component?.ports.find((port) => port.id === other.portId)?.label || other.portId}`, wire.label || wireId]);
+          } else found.push([other.kind, wire.label || wireId]);
         }
       }
-      return '';
+      return found.length ? found : [['', '']];
     };
     const rows = [];
     for (const componentId of document.componentOrder) {
       const component = document.components[componentId];
-      component.ports.forEach((port, index) => rows.push([
-        component.designator,
-        index + 1,
-        port.label,
-        port.function || '',
-        destination(componentId, port.id),
-      ]));
+      for (const port of component.ports) for (const [to, wire] of destinations(componentId, port.id)) rows.push([component.designator, port.label, port.function || '', to, wire]);
     }
     return {
       filename: `${safeName}-connection-table.csv`,
@@ -367,7 +396,7 @@ export function generateExport(project, format, options = {}) {
         wire.signal || wire.label || '',
         endpointName(document, wire.source),
         endpointName(document, wire.target),
-        'OPEN/CLOSED',
+        'CLOSED',
         '',
       ];
     });
@@ -430,17 +459,24 @@ export function generateExport(project, format, options = {}) {
     return [pattern.color, pattern.secondaryColor || pattern.stripeColor || pattern.tracerColor].filter(Boolean).join('/');
   };
 
+  if (format === 'plant-book-html') return { filename: `${safeName}-drawing-set.html`, mediaType: 'text/html; charset=utf-8', body: plantBook(project, { modelId: editor.modelId, viewKind: editor.viewKind }) };
+  if (/^plant-\w+-csv$/.test(format)) {
+    const report = readPlant(project, { modelId: editor.modelId, viewKind: editor.viewKind }).reports.find((item) => `plant-${item.id}-csv` === format);
+    if (report) return table(`plant-${report.id}`, [report.columns, ...report.rows.map((row) => row.cells)]);
+  }
+
   if (format === 'wire-list-csv') {
     const formboard = project.getFormboard(editor.modelId);
     const lengths = new Map(formboard.wires.map((wire) => [wire.wireId, wire]));
     const netOf = new Map();
+    const sizes = new Map(computeCabling(document, project.getCablingConfig()).conductors.map((entry) => [entry.wireId, entry.sizeMm2]));
     for (const net of deriveNets(document)) for (const id of net.wireIds) netOf.set(id, net.id);
     return table('wire-list', [
-      ['Item', 'Wire ID', 'Label', 'Signal', 'Net', 'Kind', 'From', 'From pin', 'From function', 'To', 'To pin', 'To function', 'Colour', 'Pattern', 'Routed length', 'Set length', 'Unit'],
+      ['Item', 'Wire ID', 'Label', 'Signal', 'Net', 'Kind', 'From', 'From pin', 'From function', 'To', 'To pin', 'To function', 'Colour', 'Pattern', 'Wire size', 'Routed length', 'Set length', 'Unit'],
       ...document.wireOrder.map((id, index) => {
         const wire = document.wires[id];
         return [index + 1, id, wire.label || '', wire.signal || '', netOf.get(id) || '', wire.kind, ...end(wire.source), ...end(wire.target),
-          colourOf(wire), wire.style?.pattern?.kind || 'solid', lengths.get(id)?.routedLengthMm ?? '', lengths.get(id)?.setLengthMm ?? '', document.metadata?.units || 'mm'];
+          colourOf(wire), wire.style?.pattern?.kind || 'solid', sizeText(sizes.get(id)), lengths.get(id)?.routedLengthMm ?? '', lengths.get(id)?.setLengthMm ?? '', document.metadata?.units || 'mm'];
       }),
     ]);
   }
@@ -471,6 +507,49 @@ export function generateExport(project, format, options = {}) {
     ]);
   }
 
+  if (format === 'cabling-csv') {
+    const { conductors, bundles } = computeCabling(document, project.getCablingConfig());
+    const thick = new Map(bundles.map((bundle) => [bundle.name, bundle]));
+    const fixed = (value, digits) => (value === null || value === undefined ? '' : Number(value.toFixed(digits)));
+    return table('cabling', [
+      ['Wire ID', 'Label', 'From', 'To', 'Wire size', 'mm2', 'Bundle', 'Loaded in bundle', 'Current A', 'Capacity A (estimate)', 'Load %', 'Fuse A', 'Voltage V', 'Drop V (both ways)', 'Drop %', 'Length mm', 'Length from', 'Cut length mm', 'Bundle diameter mm', 'Smallest bend radius mm'],
+      ...conductors.map((entry) => {
+        const wire = document.wires[entry.wireId];
+        const bundle = thick.get(entry.bundle);
+        return [entry.wireId, wire.label || '', endpointName(document, wire.source), endpointName(document, wire.target), sizeText(entry.sizeMm2), fixed(entry.sizeMm2, 3), entry.bundle, entry.loadedInBundle,
+          entry.currentA ?? '', fixed(entry.capacityA, 1), fixed(entry.loadPercent, 0), entry.fuseA ?? '', entry.voltageV ?? '', fixed(entry.dropV, 3), fixed(entry.dropPercent, 2),
+          fixed(entry.lengthMm, 1), entry.lengthFrom, entry.cutLengthMm, fixed(bundle?.outerDiameterMm, 1), fixed(bundle?.minimumBendRadiusMm, 0)];
+      }),
+    ]);
+  }
+
+  if (format === 'wire-labels-csv') {
+    // one row per sleeve: what the end says, and where it and the other end go
+    const sizes = new Map(computeCabling(document, project.getCablingConfig()).conductors.map((entry) => [entry.wireId, sizeText(entry.sizeMm2)]));
+    return table('wire-labels', [
+      ['Wire ID', 'End', 'Text', 'This end', 'Other end', 'Wire size', 'Colour'],
+      ...document.wireOrder.flatMap((id) => {
+        const wire = document.wires[id];
+        const [a, b] = [wire.source, wire.target].map((endpoint) => end(endpoint).slice(0, 2).filter(Boolean).join('.'));
+        return [['A', a, b], ['B', b, a]].map(([side, here, there]) => [id, side, `${wire.label || id} ${here}`, here, there, sizes.get(id) || '', colourOf(wire)]);
+      }),
+    ]);
+  }
+
+  if (format === 'harness-test-csv') {
+    // For a harness tester: the pins of a net are joined, and no net touches another. Testing each net against all
+    // the later ones joined together finds every short with one step a net.
+    const nets = deriveNets(document).filter((net) => net.pins.length);
+    const pin = (entry) => `${entry.designator}.${entry.pin}`;
+    const steps = [];
+    for (const net of nets) for (const other of net.pins.slice(1)) steps.push(['continuity', net.id, pin(net.pins[0]), pin(other), 'CLOSED']);
+    nets.slice(0, -1).forEach((net, index) => steps.push(['isolation', net.id, pin(net.pins[0]), nets.slice(index + 1).map((other) => pin(other.pins[0])).join(' '), 'OPEN']));
+    const used = new Set(nets.flatMap((net) => net.pins.map((entry) => `${entry.componentId}:${entry.portId}`)));
+    const empty = document.componentOrder.flatMap((id) => document.components[id].ports.filter((port) => !used.has(`${id}:${port.id}`)).map((port) => `${document.components[id].designator}.${port.label || port.id}`));
+    for (const name of empty) if (nets.length) steps.push(['isolation', '(not connected)', name, nets.map((net) => pin(net.pins[0])).join(' '), 'OPEN']);
+    return table('harness-test', [['Step', 'Test', 'Net', 'Point A', 'Points B (joined)', 'Expected', 'Result'], ...steps.map((step, index) => [index + 1, ...step, ''])]);
+  }
+
   if (format === 'net-table-csv') {
     return table('net-table', [
       ['Net', 'Signals', 'Pins', 'Conductors', 'Pin list', 'Conductor list'],
@@ -490,7 +569,7 @@ export function generateExport(project, format, options = {}) {
   }
 
   if (format === 'bom-json') {
-    return json('bom', { schema: 'routecore-bom/1', project: meta.name, modelId: editor.modelId, items: autoBomRows(document, project.listBomItems(editor.modelId)) });
+    return json('bom', { schema: 'routecore-bom/1', project: meta.name, modelId: editor.modelId, items: autoBomRows(allSheets(project, editor), project.listBomItems(editor.modelId), project.getCablingConfig()) });
   }
 
   if (format === 'cut-list-json') {
@@ -507,10 +586,11 @@ export function generateExport(project, format, options = {}) {
     const sheets = [
       ['BOM', 'bom-csv'], ['Connection Table', 'connection-table-csv'], ['Wire List', 'wire-list-csv'], ['Cut List', 'cut-list-csv'],
       ['Termination Schedule', 'termination-schedule-csv'], ['Pinout', 'pinout-csv'], ['Net Table', 'net-table-csv'],
+      ['Cabling', 'cabling-csv'], ['Wire Labels', 'wire-labels-csv'], ['Harness Test', 'harness-test-csv'],
       ['Continuity', 'continuity-csv'], ['Tools', 'tools-csv'], ['Validation', 'validation-csv'],
     ].map(([name, id]) => ({
       name,
-      rows: parseCsv(generateExport(project, id, options).body, ',').map((row, index) => (index === 0 ? row : row.map((cell) => (/^-?\d+(\.\d+)?$/.test(cell) && !/^0\d/.test(cell) ? Number(cell) : cell)))),
+      rows: parseCsv(generateExport(project, id, options).body, ',').map((row, index) => (index === 0 ? row : row.map((value) => value.replace(/^'(?=[=@+\t-])/, '')).map((cell) => (/^-?\d+(\.\d+)?$/.test(cell) && !/^0\d/.test(cell) ? Number(cell) : cell)))),
     }));
     const revisions = project.listRevisions(editor.modelId);
     sheets.push({ name: 'Revision Summary', rows: [['Revision', 'Message', 'State', 'Created', 'Released', 'Errors', 'Warnings'], ...revisions.map((revision) => [revision.name || revision.id, revision.message || '', revision.lifecycleState || '', revision.createdAt || '', revision.releasedAt || '', revision.validation?.error ?? '', revision.validation?.warning ?? ''])] });

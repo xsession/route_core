@@ -21,7 +21,10 @@ with a [video](docs/tutorial/routecore-tutorial.mp4).
 - Plan Layout and Schematic views, generated Assembly models with stable origin mappings, immutable revisions, non-destructive command-history checkout, project checkpoints and integrity checks.
 - Design-rule checking with derived nets, a severity policy and waivers; findings in the Problems tab and in the exports.
 - Imports of wiring schedules (CSV), KiCad netlists, WireViz files and neutral netlists, checked before they are committed as one change.
-- Twenty-one exports, among them wire list, termination schedule, net table, a manufacturing workbook (XLSX) and WireViz.
+- Thirty-five exports, among them wire list, termination schedule, net table, a manufacturing workbook (XLSX) and WireViz.
+- Electrical drawings on several sheets: contacts and coils of one device with cross-references by sheet, interruption points, terminal strips, PLC cards, structured tags, wire numbering, lists of terminals, cables, connections and PLC points, and a printable drawing set. See [Drawings and lists](#drawings-and-lists).
+- A 3D bench: boards, housings and mounting plates in space, cables that hang and bend between them, their length and the direction of each plug. See [The 3D bench](#the-3d-bench).
+- A library of real connectors, contacts, wires and cables, and a reader that fills a new part in from its data sheet. See [Parts from data sheets](#parts-from-data-sheets).
 - A command line tool and a local MCP server for scripts and agents. See [docs/AUTOMATION.md](docs/AUTOMATION.md).
 - Loopback-only HTTP runtime, strict CSP, no telemetry, no accounts, no cloud API, no external fonts, and no runtime package dependencies.
 
@@ -61,6 +64,46 @@ node apps/studio/server/main.mjs --open --project ./RouteCore-Demonstration.rout
 ```
 
 The server binds only to `127.0.0.1` or `::1`. By default, non-portable direct launches keep settings and libraries in `~/.routecore`; set `ROUTECORE_HOME` to choose another local directory. RouteCore writes new projects as `.routecore` files and can open legacy `.ohcad` project files without conversion.
+
+## Working on the canvas
+
+Drag with the middle mouse button to move the drawing, turn the wheel to zoom. The right mouse button opens a menu for
+what is under it: a component, a pin, a wire, a label, several selected parts or the empty sheet.
+Drop-down lists are drawn in the page and can be searched; questions are too, so both also work where a browser
+shows no windows of its own (the browser pane of an editor, a VS Code web view).
+
+## Drawings and lists
+
+A project has as many sheets as it needs. Right-click the empty sheet to place contacts of a device, a relay with its
+contacts, an interruption point, a terminal strip or a PLC card. A coil shows on which sheets its contacts are, and each
+contact names the sheet of its coil. **Lists** has the terminal, cable, connection and PLC lists; **Number…** numbers
+devices and wires; **Drawing set** makes one file to print, with a title block on every sheet and all lists after them.
+
+- A cross-reference names the sheet, not the column on it.
+- The exports of a single drawing (SVG, PNG, DXF) hold the sheet that is open; the drawing set holds all of them.
+- Only the usual sizes of cabinet parts are known. Check those that are marked *typical* and type in the others from
+  the data sheet.
+
+## The 3D bench
+
+The bench shows the open sheet in space: each connector on its board, housing or mounting plate, and a cable for each
+bundle of wires. Move and turn the parts, load a panel or a housing as a GLB or STL file (export STEP to one of them
+first), and read the length of every cable. Ribbon, flat flexible (FFC), round and single-core cables each have their
+own look, thickness and smallest bending radius.
+
+- A length includes 5 % to spare unless it is changed. It was within a few percent of a hand calculation, and 0 to 2 %
+  short in tight bends.
+- The thickness and bending radius of ribbon and flat flexible cables are assumed values: replace them with those of the
+  cable that is bought.
+- Wide flat cables are tested for touching along their middle line only, and a loaded model is a surface without an inside.
+- On a mounting plate the wires end at the lower front edge of the device.
+
+## Parts from data sheets
+
+Give the library a PDF of a connector or cable data sheet. It reads the maker, order numbers, pitch, contacts, ratings,
+wire range and sizes, shows each with the place it was found, and asks for what it did not find: depth and height are
+often only in a drawing. Nothing is stored before it is confirmed. A value that was guessed is marked.
+The pictures and 3D models of the parts are drawn from their sizes. They are not photographs or CAD files of the maker.
 
 ## Import a netlist
 

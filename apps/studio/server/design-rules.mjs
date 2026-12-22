@@ -2,6 +2,9 @@
 // Rules are pure functions over the document; each finding carries a rule id, a severity, the entities it is
 // about, a message and a fingerprint that stays the same while the cause stays the same (the key for waivers).
 import { HarnessEditorEngine } from '../../../packages/harness-editor-core/dist/index.js';
+import { cablingConfig, computeCabling, mm2ToAwg, sizeText, suggestSize } from '../public/js/cabling.js';
+import { plantOf, tagOf } from '../public/js/plant.js';
+import { catalogueParts } from './catalogue.mjs';
 import { sha256 } from './util.mjs';
 
 export const RULES = Object.freeze([
@@ -20,6 +23,14 @@ export const RULES = Object.freeze([
   { id: 'RC-MFG-001', group: 'manufacturing', severity: 'warning', title: 'Conductor has no routed length' },
   { id: 'RC-MFG-002', group: 'manufacturing', severity: 'warning', title: 'Duplicate conductor label' },
   { id: 'RC-BOM-001', group: 'data', severity: 'info', title: 'Component without a part number' },
+  { id: 'RC-CAB-001', group: 'cabling', severity: 'info', title: 'Conductors without a wire size' },
+  { id: 'RC-CAB-002', group: 'cabling', severity: 'error', title: 'Current above what the conductor carries' },
+  { id: 'RC-CAB-003', group: 'cabling', severity: 'warning', title: 'Voltage drop above the limit' },
+  { id: 'RC-CAB-004', group: 'cabling', severity: 'error', title: 'Wire size does not fit the contact' },
+  { id: 'RC-CAB-005', group: 'cabling', severity: 'error', title: 'Current above the rating of the contact' },
+  { id: 'RC-CAB-006', group: 'cabling', severity: 'error', title: 'Voltage above the rating of the connector' },
+  { id: 'RC-CAB-007', group: 'cabling', severity: 'info', title: 'Conductors without an entered length' },
+  { id: 'RC-CAB-008', group: 'cabling', severity: 'error', title: 'Fuse does not protect the conductor' },
   { id: 'RC-DOC-001', group: 'documentation', severity: 'info', title: 'Conductor without label or signal' },
 ]);
 const RULE = new Map(RULES.map((rule) => [rule.id, rule]));
@@ -32,6 +43,9 @@ function portOf(document, endpoint) {
   if (endpoint?.kind !== 'port') return null;
   return document.components[endpoint.componentId]?.ports.find((port) => port.id === endpoint.portId) || null;
 }
+
+/** Several of these may carry one name: they are drawn in parts. */
+const SHARED = new Set(['part', 'terminal', 'plc', 'link']);
 
 function nodeKey(endpoint) {
   if (endpoint?.kind === 'port') return `port:${endpoint.componentId}:${endpoint.portId}`;
@@ -67,6 +81,21 @@ export function deriveNets(document) {
     if (a) add(a);
     if (b) add(b);
     if (a && b) parent.set(find(a), find(b));
+  }
+  // the two sides of a terminal and bridged terminals are one; interruption points of one name too
+  const named = new Map();
+  const same = (key, name) => { if (!parent.has(key)) return; if (named.has(name)) parent.set(find(key), find(named.get(name))); else named.set(name, key); };
+  for (const id of document.componentOrder) {
+    const component = document.components[id];
+    if (!component) continue;
+    const { role, jumpers } = plantOf(component);
+    if (role !== 'terminal' && role !== 'link') continue;
+    const tag = tagOf(component, document);
+    for (const port of component.ports) {
+      const key = `port:${id}:${port.id}`;
+      if (role === 'link') same(key, `~${component.designator}`);
+      else { same(key, `${tag}:${port.label || port.id}`); jumpers.forEach((group, index) => { if (group.includes(port.label)) same(key, `${id} bridge ${index}`); }); }
+    }
   }
   const groups = new Map();
   for (const wire of wires) {
@@ -111,6 +140,68 @@ export function deriveNets(document) {
   return nets;
 }
 
+let catalogue = null;
+/** The catalogue part with this number: connectors and contacts carry ratings and the wire sizes they take. */
+function catalogued(mpn) {
+  catalogue ||= new Map(catalogueParts().filter((part) => part.kind === 'connector' || part.kind === 'contact').map((part) => [part.mpn, part]));
+  return catalogue.get(String(mpn || '').trim()) || null;
+}
+
+/** The electrical side of the wiring: sizes against current, drop, fuse, contacts and connector ratings. */
+function checkCabling(document, config, emit) {
+  const { conductors } = computeCabling(document, config);
+  const name = (id) => document.wires[id].label || id;
+  const amps = (value) => `${Number(value.toPrecision(3))} A`;
+  const without = conductors.filter((entry) => !entry.sizeMm2);
+  if (without.length) emit('RC-CAB-001', without.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${without.length} of ${conductors.length} conductors have no wire size: their current, voltage drop and contacts are not checked.`, { count: without.length });
+  const drawn = conductors.filter((entry) => entry.lengthFrom !== 'entered');
+  if (drawn.length) emit('RC-CAB-007', drawn.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${drawn.length} of ${conductors.length} conductors have no entered length: they would be cut to the drawing (${config.mmPerUnit} mm per unit).`, { count: drawn.length });
+  const onPin = new Map();
+  for (const entry of conductors) {
+    const wire = document.wires[entry.wireId];
+    const entity = [{ kind: 'wire', id: entry.wireId }];
+    const better = suggestSize(entry, config);
+    const advice = better && better > (entry.sizeMm2 || 0) ? ` Use ${sizeText(better)} or more.` : '';
+    if (entry.capacityA !== null && entry.currentA > entry.capacityA) {
+      emit('RC-CAB-002', entity, `Conductor ${name(entry.wireId)}: ${amps(entry.currentA)} on ${sizeText(entry.sizeMm2)}, which carries about ${amps(entry.capacityA)} at ${config.ambientC} °C with ${entry.loadedInBundle} loaded in the bundle.${advice}`, { currentA: entry.currentA, capacityA: entry.capacityA });
+    }
+    if (entry.capacityA !== null && entry.fuseA > entry.capacityA) {
+      emit('RC-CAB-008', entity, `Conductor ${name(entry.wireId)}: a ${amps(entry.fuseA)} fuse on ${sizeText(entry.sizeMm2)}, which carries about ${amps(entry.capacityA)}.${advice}`, { fuseA: entry.fuseA, capacityA: entry.capacityA });
+    }
+    if (entry.dropPercent !== null && entry.dropPercent > config.maximumDropPercent) {
+      emit('RC-CAB-003', entity, `Conductor ${name(entry.wireId)}: ${entry.dropV.toFixed(2)} V (${entry.dropPercent.toFixed(1)} %) is lost there and back; the limit is ${config.maximumDropPercent} %.${advice}`, { dropV: entry.dropV, dropPercent: entry.dropPercent });
+    }
+    for (const endpoint of [wire.source, wire.target]) {
+      const port = portOf(document, endpoint);
+      if (!port) continue;
+      const component = document.components[endpoint.componentId];
+      const housing = catalogued(component.labels?.partNumber);
+      const contact = catalogued(component.metadata?.contact) || catalogued(housing?.contacts?.[0]);
+      const key = `${endpoint.componentId}\u0000${endpoint.portId}`;
+      const pin = onPin.get(key) || { component, port, housing, currentA: 0, wireIds: [] };
+      pin.currentA += entry.currentA || 0;
+      pin.wireIds.push(entry.wireId);
+      onPin.set(key, pin);
+      const takes = contact?.specs || housing?.specs;
+      if (entry.sizeMm2 && takes?.awgMin != null && takes?.awgMax != null) {
+        const awg = mm2ToAwg(entry.sizeMm2);
+        if (awg > takes.awgMin + 0.6 || awg < takes.awgMax - 0.6) {
+          emit('RC-CAB-004', [...entity, { kind: 'port', id: port.id }, { kind: 'component', id: component.id }], `Conductor ${name(entry.wireId)} (${sizeText(entry.sizeMm2)}, AWG ${awg.toFixed(1)}) does not fit ${component.designator}.${port.label || port.id}: ${(contact || housing).mpn} takes AWG ${takes.awgMin} to ${takes.awgMax}.`);
+        }
+      }
+      if (entry.voltageV && housing?.specs?.ratedVoltageV && entry.voltageV > housing.specs.ratedVoltageV) {
+        emit('RC-CAB-006', [...entity, { kind: 'port', id: port.id }, { kind: 'component', id: component.id }], `${component.designator}.${port.label || port.id}: ${entry.voltageV} V on ${housing.mpn}, rated ${housing.specs.ratedVoltageV} V.`);
+      }
+    }
+  }
+  for (const { component, port, housing, currentA, wireIds } of onPin.values()) {
+    const rated = housing?.specs?.ratedCurrentA;
+    if (rated && currentA > rated) {
+      emit('RC-CAB-005', [{ kind: 'port', id: port.id }, { kind: 'component', id: component.id }], `${component.designator}.${port.label || port.id}: ${amps(currentA)} in ${wireIds.length} conductor${wireIds.length === 1 ? '' : 's'}; ${housing.mpn} is rated ${rated} A a contact.`, { currentA, ratedA: rated });
+    }
+  }
+}
+
 /** Run the built-in rules. options.bomItems: the project's BOM assignments; options.severity: { ruleId: severity | 'off' }. */
 export function runDesignRules(document, options = {}) {
   const findings = [];
@@ -126,8 +217,8 @@ export function runDesignRules(document, options = {}) {
 
   const byDesignator = new Map();
   for (const component of components) {
-    const key = (component.designator || '').trim();
-    if (!key) continue;
+    if (!(component.designator || '').trim() || SHARED.has(plantOf(component).role)) continue;
+    const key = tagOf(component, document).replace(/^-/, '');
     byDesignator.set(key, [...(byDesignator.get(key) || []), component.id]);
   }
   for (const [designator, ids] of byDesignator) {
@@ -162,10 +253,11 @@ export function runDesignRules(document, options = {}) {
       }
     }
     for (const [label, ids] of labels) {
-      if (ids.length > 1) emit('RC-STR-003', [{ kind: 'component', id: component.id }, ...ids.map((id) => ({ kind: 'port', id }))], `${component.designator}: pin label ${label} is used ${ids.length} times.`, { label });
+      if (ids.length > 1 && plantOf(component).role !== 'terminal') emit('RC-STR-003', [{ kind: 'component', id: component.id }, ...ids.map((id) => ({ kind: 'port', id }))], `${component.designator}: pin label ${label} is used ${ids.length} times.`, { label });
     }
     if (component.ports.length && !connected.has(component.id)) emit('RC-STR-007', [{ kind: 'component', id: component.id }], `${component.designator} has no conductor on any pin.`);
-    if (component.kind !== 'branch-point' && !assigned.has(component.id) && !(component.labels?.partNumber || '').trim()) {
+    // a contact is bought with its relay, and an interruption point is only drawn
+    if (component.kind !== 'branch-point' && !['part', 'link'].includes(plantOf(component).role) && !assigned.has(component.id) && !(component.labels?.partNumber || '').trim()) {
       emit('RC-BOM-001', [{ kind: 'component', id: component.id }], `${component.designator} has no part number.`);
     }
   }
@@ -188,9 +280,13 @@ export function runDesignRules(document, options = {}) {
     if (!label && !(wire.signal || '').trim()) emit('RC-DOC-001', entity, `Conductor ${wire.id} has neither a label nor a signal.`);
     if (label && label !== (wire.signal || '').trim()) byLabel.set(label, [...(byLabel.get(label) || []), wire.id]);
   }
+  // one number for one potential is how many control drawings are numbered: that is no mistake
+  const netOfWire = new Map(deriveNets(document).flatMap((net) => net.wireIds.map((id) => [id, net.id])));
   for (const [label, ids] of byLabel) {
-    if (ids.length > 1) emit('RC-MFG-002', ids.map((id) => ({ kind: 'wire', id })), `Conductor label ${label} is used ${ids.length} times.`, { label });
+    if (new Set(ids.map((id) => netOfWire.get(id))).size > 1) emit('RC-MFG-002', ids.map((id) => ({ kind: 'wire', id })), `Conductor label ${label} is used ${ids.length} times.`, { label });
   }
+
+  checkCabling(document, cablingConfig(options.cabling), emit);
 
   const nets = deriveNets(document);
   for (const net of nets) {
@@ -223,7 +319,7 @@ export function runDesignRules(document, options = {}) {
 export function validateProject(project, options = {}) {
   const editor = project.loadEditorDocument({ modelId: options.modelId, pageId: options.pageId, viewKind: options.viewKind });
   const policy = project.getProjectSetting('designRules', {}) || {};
-  const result = runDesignRules(editor.document, { bomItems: project.listBomItems(editor.modelId), severity: policy.severity || {} });
+  const result = runDesignRules(editor.document, { bomItems: project.listBomItems(editor.modelId), severity: policy.severity || {}, cabling: project.getCablingConfig() });
   const findings = [...result.findings];
   const engine = new HarnessEditorEngine(structuredClone(editor.document), { autoRoute: true, validateOnChange: true });
   for (const issue of engine.validationIssues) {

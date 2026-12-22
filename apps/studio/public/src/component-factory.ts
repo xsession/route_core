@@ -23,18 +23,18 @@ function normalizedPrefix(component: ComponentNode): string {
   }
 }
 
-function nextDesignator(component: ComponentNode, document: EditorDocument): string {
+function nextDesignator(component: ComponentNode, document: EditorDocument, elsewhere: readonly string[] = []): string {
   const prefix = normalizedPrefix(component);
-  const used = new Set(document.componentOrder.map((id) => document.components[id]?.designator).filter(Boolean));
+  const used = new Set([...elsewhere, ...document.componentOrder.map((id) => document.components[id]?.designator).filter(Boolean)]);
   let number = 1;
   while (used.has(`${prefix}${number}`)) number += 1;
   return `${prefix}${number}`;
 }
 
-export function instantiateLibraryComponent(definition: LibraryComponent, point: Point, document: EditorDocument): ComponentNode {
+export function instantiateLibraryComponent(definition: LibraryComponent, point: Point, document: EditorDocument, elsewhere: readonly string[] = []): ComponentNode {
   const component = structuredClone(definition.component);
   const instanceId = createId('component');
-  const designator = nextDesignator(component, document);
+  const designator = nextDesignator(component, document, elsewhere);
   const bankMap = new Map<string, string>();
   const portMap = new Map<string, string>();
   component.id = instanceId;
@@ -73,13 +73,13 @@ export function instantiateLibraryComponent(definition: LibraryComponent, point:
   return component;
 }
 
-export function duplicateComponent(source: ComponentNode, document: EditorDocument, offset: Point = { x: 40, y: 40 }): ComponentNode {
+export function duplicateComponent(source: ComponentNode, document: EditorDocument, offset: Point = { x: 40, y: 40 }, elsewhere: readonly string[] = []): ComponentNode {
   const component = structuredClone(source);
   const instanceId = createId('component');
   const bankMap = new Map<string, string>();
   const portMap = new Map<string, string>();
   component.id = instanceId;
-  component.designator = nextDesignator(source, document);
+  component.designator = nextDesignator(source, document, elsewhere);
   component.labels.title = component.designator;
   component.position = { x: source.position.x + offset.x, y: source.position.y + offset.y };
   component.pinBanks = component.pinBanks.map((bank, index) => {

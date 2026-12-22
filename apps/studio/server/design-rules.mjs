@@ -31,6 +31,7 @@ export const RULES = Object.freeze([
   { id: 'RC-CAB-006', group: 'cabling', severity: 'error', title: 'Voltage above the rating of the connector' },
   { id: 'RC-CAB-007', group: 'cabling', severity: 'info', title: 'Conductors without an entered length' },
   { id: 'RC-CAB-008', group: 'cabling', severity: 'error', title: 'Fuse does not protect the conductor' },
+  { id: 'RC-CAB-009', group: 'cabling', severity: 'info', title: 'Conductors without a current' },
   { id: 'RC-DOC-001', group: 'documentation', severity: 'info', title: 'Conductor without label or signal' },
 ]);
 const RULE = new Map(RULES.map((rule) => [rule.id, rule]));
@@ -154,6 +155,8 @@ function checkCabling(document, config, emit) {
   const amps = (value) => `${Number(value.toPrecision(3))} A`;
   const without = conductors.filter((entry) => !entry.sizeMm2);
   if (without.length) emit('RC-CAB-001', without.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${without.length} of ${conductors.length} conductors have no wire size: their current, voltage drop and contacts are not checked.`, { count: without.length });
+  const idle = conductors.filter((entry) => entry.sizeMm2 && !entry.currentA);     // those without a size are in RC-CAB-001 already
+  if (idle.length) emit('RC-CAB-009', idle.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${idle.length} of ${conductors.length} conductors have no current: load, voltage drop and contact rating are not checked for them.`, { count: idle.length });
   const drawn = conductors.filter((entry) => entry.lengthFrom !== 'entered');
   if (drawn.length) emit('RC-CAB-007', drawn.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${drawn.length} of ${conductors.length} conductors have no entered length: they would be cut to the drawing (${config.mmPerUnit} mm per unit).`, { count: drawn.length });
   const onPin = new Map();

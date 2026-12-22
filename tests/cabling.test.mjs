@@ -76,7 +76,8 @@ test('rules: thin wire, drop, fuse, contact range and ratings; a right cable pas
     assert.deepEqual(check('good', [{ gauge_awg: 22, length_mm: 500, current_a: 1, voltage_v: 24, fuse_a: 2 }]), []);
     assert.ok(check('thin', [{ gauge_awg: 28, length_mm: 100, current_a: 2.9, voltage_v: 240 }, ...Array(3).fill({ gauge_awg: 28, length_mm: 100, current_a: 2.9 })]).includes('RC-CAB-002'));
     assert.deepEqual(check('long', [{ gauge_awg: 24, length_mm: 20000, current_a: 1, voltage_v: 12 }]), ['RC-CAB-003']);
-    assert.deepEqual(check('thick', [{ size_mm2: 2.5, length_mm: 100 }]), ['RC-CAB-004', 'RC-CAB-004']);
+    assert.deepEqual(check('thick', [{ size_mm2: 2.5, length_mm: 100, current_a: 1 }]), ['RC-CAB-004', 'RC-CAB-004']);
+    assert.deepEqual(check('nocurrent', [{ gauge_awg: 24, length_mm: 100 }]), ['RC-CAB-009'], 'nothing found must not mean nothing known');
     assert.deepEqual(check('rating', [{ gauge_awg: 22, length_mm: 100, current_a: 4, voltage_v: 400 }]), ['RC-CAB-005', 'RC-CAB-005', 'RC-CAB-006', 'RC-CAB-006']);
     assert.deepEqual(check('fuse', [{ gauge_awg: 24, length_mm: 100, current_a: 1, fuse_a: 16 }]), ['RC-CAB-008']);
     assert.deepEqual(check('empty', [{}]), ['RC-CAB-001', 'RC-CAB-007']);

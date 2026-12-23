@@ -14,14 +14,15 @@ Video: [tutorial/routecore-tutorial.mp4](tutorial/routecore-tutorial.mp4), capti
 node apps/studio/server/main.mjs --open
 ```
 
-Node 22.5 or newer, no packages. The studio opens on a demonstration harness. Everything is kept in one local
+Node 22.5 or newer, no packages. The terminal prints the address (the port is a free one unless you give
+`--port`). The studio opens on a demonstration harness. Everything is kept in one local
 `.routecore` file per project; there is no account and nothing leaves the computer.
 
 ![The studio with the demonstration harness](tutorial/images/01-demo.png)
 
 The window: the menu and the command bar on top; Explorer, Library and BOM on the left; the drawing in the
-middle with its tools; Properties, Style, Rules and Drawing on the right; Problems, Connectivity, History and
-Output below.
+middle with its tools; Properties, Style, Rules and Drawing on the right; Problems, Connectivity, Cabling, Lists,
+History and Output below. Every part of the window is described in the [user guide](USER_GUIDE.md#2-the-window).
 
 ## 1. A project
 
@@ -123,9 +124,10 @@ panel of your size; it exports as JSON and as a PDF with one page per panel.
 
 ## 10. Documents
 
-**File → Export…** has twenty-one formats: drawings (SVG), BOM, cut list, wire list, termination schedule,
-net table, pinout, continuity, formboard, the design-rule findings, a workbook with every table (XLSX),
-WireViz, and JSON for machines.
+**File → Export…** has thirty-five formats: drawings (SVG), BOM, cut list, wire list, termination schedule,
+net table, pinout, continuity, formboard, the design-rule findings, the cabling table, wire labels, a harness
+test program, the drawing set with its lists, a workbook with every table (XLSX), WireViz, and JSON for
+machines. `node scripts/routecore.mjs exports` prints them all.
 
 ![The export dialog](tutorial/images/13-export.png)
 
@@ -159,6 +161,12 @@ node scripts/mcp-server.mjs --read-only
 ```
 
 The command line tool and the MCP server for agents are described in [AUTOMATION.md](AUTOMATION.md).
+
+## Where to go next
+
+- [User guide](USER_GUIDE.md): start options, where the data is, every menu, tab and key.
+- [Troubleshooting](TROUBLESHOOTING.md): the messages you may meet and what to do.
+- [File format](FILE_FORMAT_SPECIFICATION.md): the `.routecore` file and the JSON forms.
 
 ## Making these pictures again
 

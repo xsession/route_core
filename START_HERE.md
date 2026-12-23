@@ -20,6 +20,13 @@ chmod +x run.sh
 node apps/studio/server/main.mjs --open --project ./RouteCore-Demonstration.routecore
 ```
 
-The application listens only on the local loopback interface. Stop it with `Ctrl+C` in the terminal that launched it.
+The project file in this command is part of the release ZIP. In a clone of the repository leave `--project …`
+out: a demonstration project is made at the first start.
+
+The application listens only on the local loopback interface, on a free port; the terminal prints the address.
+Add `--port 4173` to keep one address. Stop it with `Ctrl+C` in the terminal that launched it.
 
 Create new projects from **File → New project…**. Open existing `.routecore` files (legacy `.ohcad` files are also accepted) from **File → Open project…**.
+
+Next: the [tutorial](docs/TUTORIAL.md), the [user guide](docs/USER_GUIDE.md) and
+[troubleshooting](docs/TROUBLESHOOTING.md).

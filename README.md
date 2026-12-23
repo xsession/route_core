@@ -5,6 +5,14 @@ RouteCore Offline Studio is a working offline-first wiring-harness visual editor
 **New here? [The tutorial](docs/TUTORIAL.md)** goes from an empty project to exported manufacturing documents,
 with a [video](docs/tutorial/routecore-tutorial.mp4).
 
+| Document | What it holds |
+|---|---|
+| [User guide](docs/USER_GUIDE.md) | install and start, where the data is, every menu, tab and key |
+| [Tutorial](docs/TUTORIAL.md) | one small job from an empty project to the exported documents |
+| [Automation](docs/AUTOMATION.md) | design rules, imports, exports, command line, MCP server, parts store |
+| [File format](docs/FILE_FORMAT_SPECIFICATION.md) | the `.routecore` project file and the JSON forms |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | the messages you may meet and what to do |
+
 ![Drawing conductors from pin to pin](docs/tutorial/draw-wires.gif)
 
 ![The design-rule findings in the Problems tab](docs/tutorial/images/08-problems.png)
@@ -63,7 +71,10 @@ Use a specific project:
 node apps/studio/server/main.mjs --open --project ./RouteCore-Demonstration.routecore
 ```
 
-The server binds only to `127.0.0.1` or `::1`. By default, non-portable direct launches keep settings and libraries in `~/.routecore`; set `ROUTECORE_HOME` to choose another local directory. RouteCore writes new projects as `.routecore` files and can open legacy `.ohcad` project files without conversion.
+The server binds only to `127.0.0.1` or `::1`, on a free port that it prints at the start; `--port 4173` fixes the port.
+`RouteCore-Demonstration.routecore` is part of a packaged release; in a fresh clone leave `--project` out (a
+demonstration project is made at the first start) or make the file with
+`npm run demo:project -- --output ./RouteCore-Demonstration.routecore`. By default, non-portable direct launches keep settings and libraries in `~/.routecore`; set `ROUTECORE_HOME` to choose another local directory. RouteCore writes new projects as `.routecore` files and can open legacy `.ohcad` project files without conversion.
 
 ## Working on the canvas
 
@@ -181,6 +192,10 @@ npm run demo:project
 - `tests` — application, database, API, export, security, and offline-runtime tests.
 - `START_HERE.md`, `run.cmd`, `run.sh` — portable release launch path.
 - `docs/VALIDATION_REPORT.md` — release qualification evidence and boundaries.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
 
 ## Scope
 

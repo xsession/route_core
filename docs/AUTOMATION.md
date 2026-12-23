@@ -27,9 +27,18 @@ rule and its entities that stays the same while the cause does.
 | `RC-MFG-001` | warning | a routed conductor of zero length (no cut length) |
 | `RC-MFG-002` | warning | one conductor label on several conductors (other than the signal name) |
 | `RC-BOM-001` | info | a component without a part number |
+| `RC-CAB-001` | info | conductors without a wire size |
+| `RC-CAB-002` | error | a current above what the conductor carries |
+| `RC-CAB-003` | warning | a voltage drop above the limit |
+| `RC-CAB-004` | error | a wire size that does not fit the contact |
+| `RC-CAB-005` | error | a current above the rating of the contact |
+| `RC-CAB-006` | error | a voltage above the rating of the connector |
+| `RC-CAB-007` | info | conductors without an entered length |
+| `RC-CAB-008` | error | a fuse that does not protect the conductor |
+| `RC-CAB-009` | info | conductors without a current |
 | `RC-DOC-001` | info | a conductor with neither label nor signal |
 
-The editor's own geometry and routing checks appear in the same report as `EDITOR-<code>`, group `geometry`.
+`routecore rules` prints this list from the code. The editor's own geometry and routing checks appear in the same report as `EDITOR-<code>`, group `geometry`.
 
 **Nets** are derived, never stored: conductors that meet on a pin, a junction or an off-page reference are one
 net, transitively (`deriveNets`). The net table, the wire list, the netlist export and the electrical rules use
@@ -53,7 +62,8 @@ exports, the Validation sheet of the workbook, `routecore project validate`, and
 
 ## 2. Exports
 
-Twenty-one formats (`GET /api/exports`, File → Export…). Added after release 0.4.0:
+Thirty-five formats (`GET /api/exports`, File → Export…, `routecore exports` prints them all). Added after
+release 0.4.0:
 
 | Id | Content |
 |---|---|
@@ -65,6 +75,11 @@ Twenty-one formats (`GET /api/exports`, File → Export…). Added after release
 | `cut-list-json` | `routecore-cut-list/1` |
 | `workbook-xlsx` | one workbook: BOM, Connection Table, Wire List, Cut List, Termination Schedule, Pinout, Net Table, Continuity, Tools, Validation, Revision Summary |
 | `wireviz-yaml` | a WireViz harness: connectors, bundles, connection sets |
+| `cabling-csv` | the cabling table: sizes, load, voltage drop, bundles |
+| `wire-labels-csv` | wire labels, one row per wire end |
+| `harness-test-csv` | a harness test program: continuity and isolation |
+| `plant-book-html` | the drawing set: all sheets with title block and all lists, to print as PDF |
+| `plant-devices-csv`, `plant-parts-csv`, `plant-connections-csv`, `plant-potentials-csv`, `plant-terminals-csv`, `plant-cables-csv`, `plant-cores-csv`, `plant-plc-csv`, `plant-cross-csv`, `plant-checks-csv` | the lists over all sheets: devices, parts, connections, potentials, terminal diagram, cable overview, cable diagram, PLC inputs and outputs, cross-references, checks |
 
 `netlist-json` now carries `nets`. The workbook is written by `xlsx.mjs` (SpreadsheetML in a deflate ZIP, no
 library); the header row is bold and frozen, numbers are numeric cells.

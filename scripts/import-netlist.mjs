@@ -3,7 +3,7 @@
 // It is the way in for other tools (a schematic editor, a simulator) that know what is connected to what
 // and leave the harness itself (lengths, bundles, routes, parts) to RouteCore.
 //
-//   node scripts/import-netlist.mjs netlist.json --output harness.routecore [--force]
+//   node scripts/import-netlist.mjs netlist.json --output harness.routecore [--force [--keep-bench]]
 //
 // The netlist:
 //   { "name": "...", "description": "...", "organization": "...",
@@ -15,8 +15,13 @@
 //                  "label": "VBAT", "color": "#dc2626" } ] }
 // Optional, for parts and links: a component's "manufacturer", "mpn", "description", "contact" (crimp contact MPN),
 // "bom": false (listed in its own origin's BOM), "links": [{ "label", "app", ... }]; a wire's "part": { "mpn",
-// "manufacturer" | "partId" }, "length_mm", "gauge_awg", "links". The BOM of the harness (POST /api/bom/NAME/harness)
+// "manufacturer" | "partId" }, "length_mm", "gauge_awg", "links", "signal" (its net, when the label is not that),
+// "bundle", "key" (how the source knows it), and
+// "cable" when it is a core of one: { "tag": "C1", "id", "name", "mpn", "manufacturer", "description", "cores": 2,
+// "core": { "id", "label", "color", "stripe", "gauge_awg", "size_mm2" } }; wires with the same tag are one cable. The BOM of the harness (POST /api/bom/NAME/harness)
 // reads them.
+// "bodies" puts boards on the 3D bench: [{ "id", "name", "width_mm", "height_mm", "components": ["A1"], "model": "a1.glb" }].
+// Their cables get the length they need there when the netlist has none. Only this script reads the "model" files.
 // kind: connector, device, passive, terminal-point, ... (device when absent). side: west, east, north, south.
 // class: an electrical class of the editor (unknown when absent). Positions are in layout units; components
 // without one are placed on a grid.
@@ -32,11 +37,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const input = args.find((arg) => !arg.startsWith('--') && args[args.indexOf(arg) - 1] !== '--output');
   const output = args.includes('--output') ? args[args.indexOf('--output') + 1] : null;
   if (!input || !output) {
-    console.error('Usage: node scripts/import-netlist.mjs netlist.json --output harness.routecore [--force]');
+    console.error('Usage: node scripts/import-netlist.mjs netlist.json --output harness.routecore [--force [--keep-bench]]');
     process.exit(2);
   }
   try {
-    const report = createProjectFromNetlist(JSON.parse(readFileSync(input, 'utf8')), output, { force: args.includes('--force') });
+    const report = createProjectFromNetlist(JSON.parse(readFileSync(input, 'utf8')), output, { force: args.includes('--force'), keepBench: args.includes('--keep-bench'), models: true });
     console.log(JSON.stringify(report));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

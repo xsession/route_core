@@ -3,6 +3,7 @@
 import { existsSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ComponentBuilder, DEFAULT_WIRE_STYLE } from '../../../packages/harness-editor-core/dist/index.js';
+import { arrangeBench } from './bench.mjs';
 import { ProjectDatabase } from './project-database.mjs';
 
 const KINDS = new Set(['connector', 'terminal-point', 'termination', 'device', 'inline-device', 'passive', 'branch-point', 'custom']);
@@ -36,8 +37,23 @@ function wireMetadata(item) {
   if (item.gauge_awg) meta.gaugeAwg = Number(item.gauge_awg);
   for (const [key, name] of [['size_mm2', 'sizeMm2'], ['current_a', 'currentA'], ['voltage_v', 'voltageV'], ['fuse_a', 'fuseA']]) if (Number(item[key]) > 0) meta[name] = Number(item[key]);
   if (item.bundle) meta.bundle = text(item.bundle);
+  if (item.key) meta.cableKey = text(item.key);            // how its source knows the cable
+  const { tag, core } = cableOf(item);
+  if (tag) {                                              // what "Make cable" gives a wire in the studio
+    const cable = item.cable;
+    Object.assign(meta, { cableTag: tag, cableCoreId: text(core.id), cableCoreLabel: text(core.label) });
+    for (const [key, name] of [['id', 'cableDefinitionId'], ['name', 'cableName'], ['mpn', 'cablePartNumber'], ['manufacturer', 'cableManufacturer'], ['description', 'cableDescription']]) if (cable[key]) meta[name] = text(cable[key]);
+    for (const [value, name] of [[cable.cores, 'cableCores'], [core.gauge_awg, 'gaugeAwg'], [core.size_mm2, 'crossSectionMm2'], [core.size_mm2, 'sizeMm2']]) if (Number(value) > 0) meta[name] = Number(value);
+  }
   if (links(item.links).length) meta.links = links(item.links);
   return Object.keys(meta).length ? meta : null;
+}
+
+/** The cable a netlist wire is a core of: { tag, core }, both empty for a wire of its own. */
+function cableOf(item) {
+  const cable = item.cable && typeof item.cable === 'object' ? item.cable : {};
+  const core = cable.core && typeof cable.core === 'object' ? cable.core : null;
+  return core && text(cable.tag).trim() ? { tag: text(cable.tag).trim(), core } : { tag: '', core: {} };
 }
 
 /** Put the netlist's components and wires into an editor document (changed in place). Returns what was skipped. */
@@ -118,13 +134,16 @@ export function applyNetlist(document, netlist) {
     if (id !== wanted) warnings.push(`wire ${wanted}: the id is in use, imported as ${id}`);
     const label = text(item.label, id);
     if (!colours.has(label)) colours.set(label, PALETTE[colours.size % PALETTE.length]);
-    const colour = /^#[0-9a-f]{6}$/i.test(text(item.color)) ? item.color : colours.get(label);
+    const hex = (value) => /^#[0-9a-f]{6}$/i.test(text(value));
+    const { tag, core } = cableOf(item);
+    const colour = hex(item.color) ? item.color : hex(core.color) ? core.color : colours.get(label);
+    const pattern = hex(core.stripe) ? { kind: 'stripe', base: colour, stripe: core.stripe, stripeWidth: Math.max(1, DEFAULT_WIRE_STYLE.width * 0.32), repeat: 14 } : { kind: 'solid', color: colour };
     document.wires[id] = {
-      id, kind: 'discrete', label, signal: label,
+      id, kind: tag ? 'cable-core' : 'discrete', label, signal: text(item.signal, label),
       source: { kind: 'port', ...pins.get(ends[0]) },
       target: { kind: 'port', ...pins.get(ends[1]) },
       routing: { ...document.settings.defaultRouting, pattern: 'orthogonal', constraints: [] },
-      style: { ...structuredClone(DEFAULT_WIRE_STYLE), pattern: { kind: 'solid', color: colour }, zIndex: document.wireOrder.length },
+      style: { ...structuredClone(DEFAULT_WIRE_STYLE), pattern, zIndex: document.wireOrder.length },
       locked: false, hidden: false,
       ...(wireMetadata(item) ? { metadata: wireMetadata(item) } : {}),
     };
@@ -133,11 +152,22 @@ export function applyNetlist(document, netlist) {
   return { components: document.componentOrder.length, wires: document.wireOrder.length, warnings };
 }
 
-/** Write a new project file with the netlist as its layout. */
-export function createProjectFromNetlist(netlist, output, { force = false } = {}) {
+/** The 3D bench of a project file, or null. */
+function benchOf(path) {
+  let project;
+  try {
+    project = new ProjectDatabase(path);
+    return project.loadEditorDocument({ viewKind: 'layout' }).document.metadata?.workbench || null;
+  } catch { return null; } finally { project?.close(); }
+}
+
+/** Write a new project file with the netlist as its layout, and its bodies on the 3D bench. `keepBench`: what stands on the bench of the replaced project stays there. */
+export function createProjectFromNetlist(netlist, output, { force = false, keepBench = false, models = false } = {}) {
   const path = resolve(output);
+  let kept = null;
   if (existsSync(path)) {
     if (!force) throw new Error(`${path} exists: pass --force to replace it`);
+    if (keepBench) kept = benchOf(path);
     for (const suffix of ['', '-shm', '-wal']) rmSync(`${path}${suffix}`, { force: true });
   }
   const project = ProjectDatabase.create(path, {
@@ -147,6 +177,9 @@ export function createProjectFromNetlist(netlist, output, { force = false } = {}
   try {
     const editor = project.loadEditorDocument({});
     const report = applyNetlist(editor.document, netlist);
+    const bench = arrangeBench(project, editor.document, netlist, { kept, models });
+    report.warnings.push(...bench.warnings);
+    if (bench.bodies) Object.assign(report, { bodies: bench.bodies, estimated: bench.estimated });
     editor.document.metadata = { ...(editor.document.metadata || {}), title: text(netlist.name, 'Layout'), source: text(netlist.source, 'netlist') };
     project.saveEditorDocument({ modelId: editor.modelId, pageId: editor.pageId, viewKind: editor.viewKind,
       document: editor.document, selectedEntities: [], reason: 'import netlist' });

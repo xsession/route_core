@@ -129,3 +129,43 @@ test('a harness from a netlist with parts: its BOM has connectors, contacts and 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('the wires of one cable in a netlist become its cores, and the BOM has the cable once', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'routecore-cable-'));
+  const path = join(home, 'cable.routecore');
+  try {
+    const pins = [{ id: '1' }, { id: '2' }, { id: '3' }];
+    const cable = (label, color, more = {}) => ({ tag: 'C1', name: 'Pair', mpn: '9841', manufacturer: 'Belden', cores: 2, core: { id: label, label, color, gauge_awg: 24, ...more } });
+    createProjectFromNetlist({
+      name: 'Cable', components: [{ id: 'A', pins }, { id: 'B', pins }],
+      wires: [
+        { id: 'W1', from: { component: 'A', pin: '1' }, to: { component: 'B', pin: '1' }, label: 'C1 CANH', signal: 'CANH', length_mm: 500, cable: cable('white', '#f8fafc', { stripe: '#2563eb' }) },
+        { id: 'W2', from: { component: 'A', pin: '2' }, to: { component: 'B', pin: '2' }, label: 'C1 CANL', length_mm: 520, cable: cable('blue', '#2563eb', { gauge_awg: undefined, size_mm2: 0.25 }) },
+        { id: 'W3', from: { component: 'A', pin: '3' }, to: { component: 'B', pin: '3' }, label: 'GND', length_mm: 500, cable: { mpn: 'no tag and no core' } },
+      ],
+    }, path);
+    const service = new ProjectService({ home });
+    service.openProject(path);
+    const running = await createStudioServer(service, { host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${running.port}`;
+    try {
+      const { wires } = (await (await fetch(`${base}/api/project/document`)).json()).document;
+      assert.deepEqual(['W1', 'W2', 'W3'].map((id) => wires[id].kind), ['cable-core', 'cable-core', 'discrete']);
+      assert.deepEqual([wires.W1.signal, wires.W2.signal], ['CANH', 'C1 CANL']);
+      assert.deepEqual([wires.W1.metadata.cableTag, wires.W1.metadata.cableCoreLabel, wires.W1.metadata.cableCores, wires.W1.metadata.gaugeAwg], ['C1', 'white', 2, 24]);
+      assert.equal(wires.W1.style.pattern.kind, 'stripe');
+      assert.equal(wires.W2.metadata.sizeMm2, 0.25);                     // what the cabling rules read
+      assert.equal(wires.W2.style.pattern.color, '#2563eb');
+      const bom = await (await fetch(`${base}/api/bom/cable/harness`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
+      const lines = bom.rows.filter((row) => row.part.mpn === '9841');
+      assert.equal(lines.length, 1);
+      assert.deepEqual(lines[0].refs, ['C1']);
+      assert.ok(lines[0].quantity >= 0.52 && lines[0].quantity < 0.7);       // the longest core with its allowance, not the sum
+    } finally {
+      await new Promise((done) => running.server.close(done));
+      service.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

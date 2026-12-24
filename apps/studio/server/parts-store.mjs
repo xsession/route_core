@@ -303,16 +303,29 @@ export function harnessBomLines(document, store, { project = '', cabling = undef
       }
     }
   }
+  // the cores of a cable are bought as one piece, as long as the longest of them
+  const cables = new Map();
   for (const wireId of document.wireOrder || []) {
     const wire = document.wires[wireId];
     if (!wire) continue;
     const meta = wire.metadata || {};
     const length = cut.get(wireId) || 0;
+    if (meta.cableTag && meta.cablePartNumber) {
+      const key = JSON.stringify([meta.cableTag, meta.cablePartNumber]);
+      const cable = cables.get(key);
+      if (cable) cable.length = Math.max(cable.length, length);
+      else cables.set(key, { meta, length, wireId });
+      continue;
+    }
     const partId = meta.partId && store.getPart(meta.partId) ? store.getPart(meta.partId).id
       : meta.mpn ? partFor(meta.manufacturer || '', meta.mpn, meta.description || 'wire', 'wire')
         : partFor('', 'WIRE (not chosen)', 'wire whose part is not chosen yet', 'wire');
     lines.push({ ref: wire.label || wireId, partId, quantity: Math.round(length) / 1000, unit: 'm',
       links: [linkTo('wire', wireId), ...(Array.isArray(meta.links) ? meta.links : [])] });
+  }
+  for (const { meta, length, wireId } of cables.values()) {
+    lines.push({ ref: meta.cableTag, partId: partFor(meta.cableManufacturer || '', meta.cablePartNumber, meta.cableDescription || meta.cableName || 'cable', 'cable'),
+      quantity: Math.round(length) / 1000, unit: 'm', links: [linkTo('wire', wireId), ...(Array.isArray(meta.links) ? meta.links : [])] });
   }
   return { lines, parts };
 }

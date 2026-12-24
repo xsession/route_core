@@ -159,6 +159,8 @@ function checkCabling(document, config, emit) {
   if (idle.length) emit('RC-CAB-009', idle.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${idle.length} of ${conductors.length} conductors have no current: load, voltage drop and contact rating are not checked for them.`, { count: idle.length });
   const drawn = conductors.filter((entry) => entry.lengthFrom !== 'entered');
   if (drawn.length) emit('RC-CAB-007', drawn.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${drawn.length} of ${conductors.length} conductors have no entered length: they would be cut to the drawing (${config.mmPerUnit} mm per unit).`, { count: drawn.length });
+  const estimated = conductors.filter((entry) => entry.lengthFrom === 'entered' && document.wires[entry.wireId].metadata?.estimatedLengthMm === entry.lengthMm);
+  if (estimated.length) emit('RC-CAB-007', estimated.map((entry) => ({ kind: 'wire', id: entry.wireId })), `${estimated.length} of ${conductors.length} conductors have an estimated length, from where the boards were put on the 3D bench at first. Move them to their places there and set the needed lengths, or enter them.`, { count: estimated.length });
   const onPin = new Map();
   for (const entry of conductors) {
     const wire = document.wires[entry.wireId];

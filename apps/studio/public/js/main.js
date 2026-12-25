@@ -1129,6 +1129,12 @@ class StudioApplication {
     }
     /** Select what a host's link names: "component:J1", "wire:W3" or a bare component id; then show it. */
     selectFromLink(value) {
+        if (value === 'bench' || value.startsWith('bench:')) { // the 3D bench, at one cable of it
+            const show = () => { const key = value.slice(6); if (key && this.benchView?.bench.cables[key])
+                this.benchView.select({ kind: 'cable', id: key }); };
+            void this.openBench().then(show);
+            return;
+        }
         const [kind, ...rest] = value.includes(':') && /^(component|wire)$/.test(value.split(':')[0]) ? value.split(':') : ['component', value];
         const id = rest.join(':');
         const document = this.host.engine.document;

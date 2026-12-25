@@ -8,6 +8,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { escapeAttribute, escapeHtml } from './dom.js';
 import { cableGeometry } from './workbench-cable.js';
 import { add, alongCable, cableInput, matedLength, dressOf, layFlat, liesFlat, newBoard, riseOf, wideOf, widthsAlong, emptyWorkbench, lengthToCut, mountDevices, newId, newPanel, homeOf, panelDxf, placeConnectors, plugAll, plugFits, plugIn, poseOf, pullOut, readStl, settleCable, size, socketOf, socketsOf, solidsOf, sub, TriangleGrid, unit, } from './workbench.js';
+/** With more connectors than this their names would cover the bench. */
+const MANY_NAMES = 24;
 const TOUCH_LIMIT = 400_000; // triangles of one model that cables are tried against
 const COLORS = { ok: 0x38bdf8, warning: 0xf59e0b, error: 0xef4444, unknown: 0x94a3b8, chosen: 0xfde047 };
 const v3 = (p) => new THREE.Vector3(p.x, p.y, p.z);
@@ -416,6 +418,7 @@ export class WorkbenchView {
         way.traverse((part) => { part.raycast = () => undefined; });
         way.visible = !plug;
         const name = this.label(item.name, mount.plugMm + (plug ? 12 : 30));
+        group.userData.name = name;
         if (plug) {
             Reflect.deleteProperty(name, 'raycast');
             group.userData.handle = name;
@@ -423,6 +426,7 @@ export class WorkbenchView {
         group.add(house, way, name);
         this.mounts.set(item.id, group);
         this.scene.add(group);
+        this.paintNames();
         this.placeConnector(item.id);
     }
     /** The real plug and the board's half under it, in the connector's own place: y the way its cable leaves, z away from the board when it lies. */
@@ -584,7 +588,14 @@ export class WorkbenchView {
         halo.material.opacity = chosen ? 1 : 0.85;
         halo.visible = chosen || level === 'error' || level === 'warning';
     }
+    /** On a full bench only the names that are asked for: those of the selected connector or cable, and of plugs that hang loose. */
+    paintNames() {
+        const what = this.selected, key = what?.kind === 'cable' ? what.id : what?.kind === 'clip' ? what.cable : '', cable = this.cables.find((item) => item.key === key), many = this.mounts.size > MANY_NAMES;
+        for (const [id, group] of this.mounts)
+            group.userData.name.visible = !many || !this.bench.mounts[id]?.bodyId || (what?.kind === 'connector' && what.id === id) || cable?.a === id || cable?.b === id;
+    }
     paintSelection() {
+        this.paintNames();
         for (const key of this.tubes.keys())
             this.colorCable(key);
         for (const [id, group] of this.mounts)
@@ -735,7 +746,7 @@ export class WorkbenchView {
                 best = { distance: hit.distance - before, what, at: plain(hit.point) };
         };
         for (const [id, item] of this.mounts) {
-            const hit = item.visible && item.userData.handle ? this.ray.intersectObject(item.userData.handle, false)[0] : undefined;
+            const hit = item.visible && item.userData.handle?.visible ? this.ray.intersectObject(item.userData.handle, false)[0] : undefined;
             if (hit && (!best || hit.distance < best.distance))
                 best = { distance: hit.distance, what: { kind: 'connector', id }, at: plain(item.position) };
         }

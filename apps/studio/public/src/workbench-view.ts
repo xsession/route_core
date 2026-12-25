@@ -15,6 +15,8 @@ import {
 import type { PlateRules, RailDevice } from './workbench.js';
 import type { WorkerAnswer, WorkerAsk } from './workbench-worker.js';
 
+/** With more connectors than this their names would cover the bench. */
+const MANY_NAMES = 24;
 export interface BenchMenuEntry { label?: string; shortcut?: string; action?: () => void | Promise<void>; disabled?: boolean; separator?: boolean }
 export type BenchSelection = { kind: 'body'; id: string } | { kind: 'connector'; id: string } | { kind: 'cable'; id: string } | { kind: 'clip'; id: string; cable: string } | null;
 export interface BenchCallbacks {
@@ -365,10 +367,12 @@ export class WorkbenchView {
     way.traverse((part) => { part.raycast = () => undefined; });
     way.visible = !plug;
     const name = this.label(item.name, mount.plugMm + (plug ? 12 : 30));
+    group.userData.name = name;
     if (plug) { Reflect.deleteProperty(name, 'raycast'); group.userData.handle = name; }                                    // a small plug is held by its name
     group.add(house, way, name);
     this.mounts.set(item.id, group);
     this.scene.add(group);
+    this.paintNames();
     this.placeConnector(item.id);
   }
   /** The real plug and the board's half under it, in the connector's own place: y the way its cable leaves, z away from the board when it lies. */
@@ -499,7 +503,13 @@ export class WorkbenchView {
     (halo.material as THREE.MeshBasicMaterial).opacity = chosen ? 1 : 0.85;
     halo.visible = chosen || level === 'error' || level === 'warning';
   }
+  /** On a full bench only the names that are asked for: those of the selected connector or cable, and of plugs that hang loose. */
+  private paintNames(): void {
+    const what = this.selected, key = what?.kind === 'cable' ? what.id : what?.kind === 'clip' ? what.cable : '', cable = this.cables.find((item) => item.key === key), many = this.mounts.size > MANY_NAMES;
+    for (const [id, group] of this.mounts) (group.userData.name as THREE.Object3D).visible = !many || !this.bench.mounts[id]?.bodyId || (what?.kind === 'connector' && what.id === id) || cable?.a === id || cable?.b === id;
+  }
   private paintSelection(): void {
+    this.paintNames();
     for (const key of this.tubes.keys()) this.colorCable(key);
     for (const [id, group] of this.mounts) ((group.children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.set(this.selected?.kind === 'connector' && this.selected.id === id ? COLORS.chosen : (group.children[0]!.userData.plain as number | undefined) ?? 0xe2e8f0);
     for (const [id, mesh] of this.clips) (mesh.material as THREE.MeshStandardMaterial).color.set(this.selected?.kind === 'clip' && this.selected.id === id ? COLORS.chosen : 0xf8fafc);
@@ -608,7 +618,7 @@ export class WorkbenchView {
       if (hit && (!best || hit.distance - before < best.distance)) best = { distance: hit.distance - before, what, at: plain(hit.point) };
     };
     for (const [id, item] of this.mounts) {
-      const hit = item.visible && item.userData.handle ? this.ray.intersectObject(item.userData.handle as THREE.Object3D, false)[0] : undefined;
+      const hit = item.visible && (item.userData.handle as THREE.Object3D | undefined)?.visible ? this.ray.intersectObject(item.userData.handle as THREE.Object3D, false)[0] : undefined;
       if (hit && (!best || hit.distance < (best as { distance: number }).distance)) best = { distance: hit.distance, what: { kind: 'connector', id }, at: plain(item.position) };
     }
     if (best) return best;                                                      // names are drawn over everything

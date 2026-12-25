@@ -201,7 +201,7 @@ The grouped view adds up one row per part.
 
 The netlist importer takes a component's `manufacturer`, `mpn`, `description`, `contact`, `bom` and `links`, and a
 wire's `part`, `length_mm`, `gauge_awg`, `signal`, `links` and `cable` (`scripts/import-netlist.mjs`). Wires with the
-same `cable.tag` are the cores of one cable, which the BOM counts once, by its longest core. The netlist's `bodies` put boards on the 3D bench; cables without a
+same `cable.tag` are the cores of one cable, which the BOM counts once, by its longest core. The netlist's `bodies` put boards on the 3D bench (with a `place`, the parts of a machine, whose `cables` and `mount`s say how its cables run); cables without a
 length get the one they need there, as an estimate (`RC-CAB-007` says so until it is changed). A body's `sockets` are the board's connectors; the component named as `plug`
 sits in it, and can be pulled out and plugged in by hand on the bench. In the studio a component with
 a part number shows its record (mates, contacts, datasheet, use), and `metadata.links` appear as buttons: framed,

@@ -43,7 +43,7 @@ export interface WorkbenchMount { bodyId: string | null; position: Vec; axis: Ve
 export interface CableClip { id: string; bodyId: string | null; position: Vec }
 /** Flat ribbon, flexible flat cable (FFC), round with a jacket, or loose wires. */
 export type CableLook = 'ribbon' | 'ffc' | 'round' | 'wires';
-export interface WorkbenchCable { look?: CableLook; pitchMm?: number; jacket?: string; clips: CableClip[]; lengthMm?: number; diameterMm?: number; bendRadiusMm?: number }
+export interface WorkbenchCable { look?: CableLook; pitchMm?: number; jacket?: string; clips: CableClip[]; lengthMm?: number; diameterMm?: number; bendRadiusMm?: number; /** what stays straight at its ends, when it is not the 10 mm of the bench */ straightMm?: number; /** a cable of a machine: its clips say where it runs, between and in the parts, which are not in its way; whoever made the machine knows what length lasts */ held?: boolean }
 export interface WorkbenchDocument {
   version: 1; bodies: WorkbenchBody[]; mounts: Record<string, WorkbenchMount>; cables: Record<string, WorkbenchCable>;
   settings: { gravity: boolean; sparePercent: number; straightMm: number };
@@ -547,13 +547,13 @@ export function cableInput(bench: WorkbenchDocument, cable: CableSpec, solids: S
   const end = (mount: WorkbenchMount): CableEnd => { const pose = place(mount.bodyId); const axis = unit(pose.turn(mount.axis)); return { at: add(add(pose.toRoom(mount.position), axis, mount.plugMm), pose.turn(mount.up || mount.axis), riseOf(mount, dress)), axis, bodyId: mount.bodyId }; };
   return {
     lengthMm: own?.lengthMm ?? cable.lengthMm ?? 0, diameterMm: dress.diameterMm, bendRadiusMm: dress.bendRadiusMm,
-    straightMm: bench.settings.straightMm, a: end(a), b: end(b), clips: (own?.clips || []).map((clip) => place(clip.bodyId).toRoom(clip.position)), solids, gravity: bench.settings.gravity,
+    straightMm: own?.straightMm ?? bench.settings.straightMm, a: end(a), b: end(b), clips: (own?.clips || []).map((clip) => place(clip.bodyId).toRoom(clip.position)), solids: own?.held ? [] : solids, gravity: bench.settings.gravity,
   };
 }
 
 /** Everything the bench can tell about one cable. `sweep`: also with every hinge in all its positions. */
 export function testCable(bench: WorkbenchDocument, cable: CableSpec, grids: ReadonlyMap<string, TriangleGrid>, options: { sweep?: boolean; from?: readonly Vec[] } = {}): CableReport | null {
-  const solids = solidsOf(bench, grids), input = cableInput(bench, cable, solids);
+  const held = Boolean(bench.cables[cable.key]?.held), solids = held ? [] : solidsOf(bench, grids), input = cableInput(bench, cable, solids);
   if (!input) return null;
   const nameA = cable.nameA || cable.a, nameB = cable.nameB || cable.b, findings: CableFinding[] = [];
   const need = neededLength(input), given = input.lengthMm > 0 ? input.lengthMm : null;
@@ -561,8 +561,8 @@ export function testCable(bench: WorkbenchDocument, cable: CableSpec, grids: Rea
   const spare = given === null ? null : given - need.lengthMm;
   const mm = (value: number): string => `${Math.round(value)} mm`;
   if (given === null) findings.push({ level: 'warning', text: `No length entered: it needs ${mm(need.lengthMm)}.` });
-  else if (spare! < -Math.max(0.5, given * 0.005)) findings.push({ level: 'error', text: `Too short by ${mm(-spare!)}: ${mm(given)} given, ${mm(need.lengthMm)} needed.` });
-  else if (spare! < need.lengthMm * bench.settings.sparePercent / 100) findings.push({ level: 'warning', text: `Only ${mm(Math.max(0, spare!))} spare: ${bench.settings.sparePercent} % of ${mm(need.lengthMm)} is wanted.` });
+  else if (spare! < -Math.max(held ? 2 : 0.5, given * (held ? 0.02 : 0.005))) findings.push({ level: 'error', text: `Too short by ${mm(-spare!)}: ${mm(given)} given, ${mm(need.lengthMm)} needed.` });
+  else if (!held && spare! < need.lengthMm * bench.settings.sparePercent / 100) findings.push({ level: 'warning', text: `Only ${mm(Math.max(0, spare!))} spare: ${bench.settings.sparePercent} % of ${mm(need.lengthMm)} is wanted.` });
   const bend = Math.min(smallestBend(shape.points), 1e6);
   if (bend < input.bendRadiusMm * 0.85 && !(spare !== null && spare < 0)) findings.push({ level: 'error', text: `Bent to ${bend.toFixed(1)} mm: the smallest radius is ${input.bendRadiusMm.toFixed(1)} mm.` });
   const wideAt = (id: string): Vec => { const mount = bench.mounts[id]!; return poseOf(bench.bodies.find((body) => body.id === mount.bodyId)).turn(wideOf(mount)); };

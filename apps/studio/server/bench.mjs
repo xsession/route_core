@@ -7,6 +7,8 @@ import { catalogueCables, catalogueParts } from './catalogue.mjs';
 const GAP = 150;                // between two boards, when no cable says how far they are
 const PLUG = 12;                // from a connector to where its wires leave, when its part is not known
 const FEET = 8;                 // a board stands on feet, so that a cable can lie under its edge
+/** [x, y, z] of the netlist, in millimetres or degrees. */
+const point = (list) => vec(...[0, 1, 2].map((k) => Number(list?.[k]) || 0));
 const positive = (value, otherwise) => (Number(value) > 0 ? Number(value) : otherwise);
 
 /** A GLB file the netlist names. Only the command line reads files: a netlist from the browser names none of this computer's. */
@@ -57,10 +59,18 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
   for (const item of items) for (const id of item.components) if (document.components[id]) bodyOf.set(id, `body:${item.id}`);
   const between = (a, b) => cables.filter((cable) => [[a, b], [b, a]].some(([from, to]) => bodyOf.get(cable.a) === from && bodyOf.get(cable.b) === to));
 
-  const columns = items.length > 4 ? Math.ceil(Math.sqrt(items.length)) : items.length;
+  // a body with a place of its own is a part of a machine: it stands there, not in the rows of boards
+  const placed = items.filter((item) => item.place), loose = items.filter((item) => !item.place);
+  for (const item of placed) {
+    const id = `body:${item.id}`, model = models && item.model ? modelOf(project, item, warnings) : null, size = positive(item.size_mm, 10);
+    bench.bodies.push({ ...newPanel(bench, size, size), id, name: String(item.name || item.id), color: '#9aa8ba', position: point(item.place.at), rotationDeg: point(item.place.turn),
+      ...(model ? { panel: undefined, model } : { panel: { width: size, height: size, thickness: 1, cutouts: [] } }) });
+  }
+  const machine = bench.bodies.length ? Math.max(...bench.bodies.map((body) => body.position.z)) + 2 * GAP : 0;
+  const columns = loose.length > 4 ? Math.ceil(Math.sqrt(loose.length)) : loose.length;
   let z = 0;
-  for (let row = 0; row * columns < items.length; row += 1) {
-    const line = items.slice(row * columns, (row + 1) * columns);
+  for (let row = 0; row * columns < loose.length; row += 1) {
+    const line = loose.slice(row * columns, (row + 1) * columns);
     if (row % 2) line.reverse();                          // there and back, so that neighbours stay neighbours
     let x = 0, last = null, deep = 0;
     for (const item of line) {
@@ -80,12 +90,13 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
     }
     z += deep + GAP;
   }
-  const spread = (axis, side) => bench.bodies.flatMap((body) => [body.position[axis] - sizes.get(body.id)[side] / 2, body.position[axis] + sizes.get(body.id)[side] / 2]);
-  const [left, right, back, front] = [Math.min(...spread('x', 'width')), Math.max(...spread('x', 'width')), Math.min(...spread('z', 'height')), Math.max(...spread('z', 'height'))];
-  for (const body of bench.bodies) { body.position.x -= (left + right) / 2; body.position.z -= (back + front) / 2; }
+  const boards = bench.bodies.filter((body) => sizes.has(body.id));
+  const spread = (axis, side) => boards.flatMap((body) => [body.position[axis] - sizes.get(body.id)[side] / 2, body.position[axis] + sizes.get(body.id)[side] / 2]);
+  const [left, right, back, front] = !boards.length ? [0, 0, 0, 0] : [Math.min(...spread('x', 'width')), Math.max(...spread('x', 'width')), Math.min(...spread('z', 'height')), Math.max(...spread('z', 'height'))];
+  for (const body of boards) { body.position.x -= (left + right) / 2; body.position.z -= machine ? back - machine : (back + front) / 2; }
 
   const before = new Map((kept?.bodies || []).map((body) => [body.id, body]));
-  for (const body of bench.bodies) {
+  for (const body of boards) {
     const old = before.get(body.id);
     if (old) for (const key of ['position', 'rotationDeg', 'hinge', 'hidden', 'opacity']) if (old[key] !== undefined) body[key] = structuredClone(old[key]);
   }
@@ -95,6 +106,24 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
     if (!socket.plug) continue;
     const plug = part(document.components[socket.plug].labels.partNumber)?.specs.model;
     plugIn(bench, socket.plug, { body, socket }, plug ? { plug } : undefined, part(socket.mpn)?.specs.model || undefined);
+  }
+  // the ends of a machine's cables, and where they are held: as the netlist says it, whatever the old bench had
+  const own = new Set(), there = new Set(bench.bodies.map((body) => body.id));
+  for (const item of Array.isArray(netlist.components) ? netlist.components : []) {
+    if (!item?.mount || !document.components[item.id] || !there.has(`body:${item.mount.body}`)) continue;
+    own.add(item.id);
+    bench.mounts[item.id] = { bodyId: `body:${item.mount.body}`, position: point(item.mount.at), axis: point(item.mount.axis), plugMm: Math.max(0, Number(item.mount.plug_mm) || 0) };
+  }
+  for (const item of Array.isArray(netlist.cables) ? netlist.cables : []) {
+    const cable = cables.find((one) => one.key.startsWith(`${item?.bundle}|`));
+    if (!cable) continue;
+    own.add(cable.key);
+    bench.cables[cable.key] = {
+      held: true,
+      ...(item.look ? { look: String(item.look) } : {}), ...(Number(item.pitch_mm) > 0 ? { pitchMm: Number(item.pitch_mm) } : {}), ...(Number(item.diameter_mm) > 0 ? { diameterMm: Number(item.diameter_mm) } : {}), ...(Number(item.bend_mm) > 0 ? { bendRadiusMm: Number(item.bend_mm) } : {}), ...(Number(item.straight_mm) > 0 ? { straightMm: Number(item.straight_mm) } : {}),
+      clips: (Array.isArray(item.clips) ? item.clips : []).filter((clip) => there.has(`body:${clip?.body}`)).map((clip) => ({ id: String(clip.id), bodyId: `body:${clip.body}`, position: point(clip.at) })),
+    };
+    if (document.wires[cable.wireIds[0]].source.componentId !== cable.a) bench.cables[cable.key].clips.reverse();       // the netlist names them from where its wires begin
   }
   const edges = new Map();
   for (const [id, bodyId] of bodyOf) {
@@ -111,18 +140,18 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
   });
   if (kept) {
     bench.bodies.unshift(...[...before.values()].filter((body) => body.panel && !bench.bodies.some((item) => item.id === body.id) && !String(body.id).startsWith('body:')));
-    const there = new Set(bench.bodies.map((body) => body.id));
+    for (const body of bench.bodies) there.add(body.id);
     for (const [id, mount] of Object.entries(kept.mounts || {})) {
-      if (!document.components[id] || (mount.bodyId && !there.has(mount.bodyId))) continue;
+      if (own.has(id) || !document.components[id] || (mount.bodyId && !there.has(mount.bodyId))) continue;
       const home = bench.mounts[id]?.socket, sockets = bench.bodies.find((body) => body.id === mount.bodyId)?.sockets || [];
       if (mount.socket && !sockets.some((socket) => socket.id === mount.socket)) continue;            // that connector is gone
       if (home && !before.get(bench.mounts[id].bodyId)?.sockets) continue;                            // the old bench knew no connectors
       bench.mounts[id] = mount;
     }
     const keys = new Set(cables.map((cable) => cable.key));
-    for (const [key, cable] of Object.entries(kept.cables || {})) if (keys.has(key)) bench.cables[key] = { ...cable, clips: (cable.clips || []).filter((clip) => !clip.bodyId || there.has(clip.bodyId)) };
+    for (const [key, cable] of Object.entries(kept.cables || {})) if (keys.has(key) && !own.has(key)) bench.cables[key] = { ...cable, clips: (cable.clips || []).filter((clip) => !clip.bodyId || there.has(clip.bodyId)) };
     Object.assign(bench.settings, kept.settings);
-  } else {
+  } else if (boards.length) {
     bench.bodies.unshift({ ...newPanel(bench, Math.ceil(right - left + 120), Math.ceil(front - back + 160)), id: 'table', name: 'Table', position: vec(0, -2, 0), color: '#b8bec7' });
   }
 

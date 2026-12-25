@@ -24,6 +24,11 @@
 // "sockets" of a body are the board's connectors: [{ "id": "J1", "name", "mpn", "x_mm", "y_mm", "faces": "up", "turn": 0, "plug": "P1" }],
 // from the top left corner; "faces": up, left, right, top or bottom (where the plug comes out). "plug" is the component plugged in.
 // Their cables get the length they need there when the netlist has none. Only this script reads the "model" files.
+// A machine stands there in its parts: a body with "place": { "at": [x, y, z], "turn": [rx, ry, rz] } (mm, degrees about x, then y, then z)
+// keeps that place. A component with "mount": { "body", "at", "axis": the way its cable leaves, "plug_mm" } sits on a body, in the body's own mm.
+// "cables" says how the wires of a "bundle" run: [{ "bundle", "look", "pitch_mm", "diameter_mm", "bend_mm", "straight_mm",
+// "clips": [{ "id", "body", "at" }] }], the clips from where the wires begin ("from"). The bodies are not in the way of such a cable:
+// its clips say where it runs. Both are taken as they are, also when the bench is kept.
 // kind: connector, device, passive, terminal-point, ... (device when absent). side: west, east, north, south.
 // class: an electrical class of the editor (unknown when absent). Positions are in layout units; components
 // without one are placed on a grid.

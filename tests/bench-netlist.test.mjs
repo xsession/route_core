@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createProjectFromNetlist } from '../scripts/import-netlist.mjs';
 import { ProjectDatabase } from '../apps/studio/server/project-database.mjs';
-import { pullOut } from '../apps/studio/public/js/workbench.js';
+import { pullOut, testCable } from '../apps/studio/public/js/workbench.js';
 import { validateProject } from '../apps/studio/server/design-rules.mjs';
 
 const pins = [{ id: '1' }, { id: '2' }];
@@ -97,5 +97,32 @@ test('a plug sits in the connector of its board; pulled out by hand it stays out
     } finally { editor.close(); }
     createProjectFromNetlist(list(), path, { force: true, keepBench: true });
     assert.equal(bench().mounts.A.socket, undefined);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('a machine stands on the bench in its parts, with its cables over the clips that hold them', () => {
+  const home = mkdtempSync(join(tmpdir(), 'routecore-bench-')), path = join(home, 'bench.routecore');
+  const end = (id, body, at, axis) => ({ id, pins, mount: { body, at, axis, plug_mm: 0 } });
+  const machine = (clipX = 40) => ({
+    name: 'Machine',
+    components: [end('z_start', 'leg:base', [0, 10, 0], [1, 0, 0]), end('a_end', 'leg:shin', [30, 10, 0], [-1, 0, 0])],
+    wires: [wire('L', 'z_start', 'a_end', '1', { length_mm: 160 })],
+    bodies: [{ id: 'leg:base', name: 'base', components: [], place: { at: [0, 100, 0], turn: [0, 0, 0] } }, { id: 'leg:shin', name: 'shin', components: [], place: { at: [100, 100, 0], turn: [0, 0, 90] } }],
+    cables: [{ bundle: 'L', diameter_mm: 2, bend_mm: 4, straight_mm: 2, clips: [{ id: 'L.2', body: 'leg:base', at: [clipX, 10, 0] }, { id: 'L.3', body: 'leg:shin', at: [10, 10, 0] }] }],
+  });
+  try {
+    assert.deepEqual(createProjectFromNetlist(machine(), path).warnings, []);
+    read(path, (_, document) => {
+      const bench = document.metadata.workbench, own = bench.cables['L|a_end|z_start'];
+      assert.deepEqual(bench.bodies.map((body) => [body.id, body.position.x, body.rotationDeg.z]), [['body:leg:base', 0, 0], ['body:leg:shin', 100, 90]]);      // no table, no rows
+      assert.deepEqual([bench.mounts.z_start.bodyId, bench.mounts.z_start.position.y, bench.mounts.a_end.axis.x], ['body:leg:base', 10, -1]);
+      assert.deepEqual([own.held, own.straightMm, own.clips.map((clip) => clip.id)], [true, 2, ['L.3', 'L.2']]);                                                // from a_end on
+      const report = testCable(bench, { key: 'L|a_end|z_start', a: 'a_end', b: 'z_start', diameterMm: 2, bendRadiusMm: 4, lengthMm: 160 }, new Map());
+      assert.deepEqual(report.findings.filter((item) => item.level === 'error'), []);
+      const short = testCable(bench, { key: 'L|a_end|z_start', a: 'a_end', b: 'z_start', diameterMm: 2, bendRadiusMm: 4, lengthMm: 80 }, new Map());
+      assert.match(short.findings[0].text, /^Too short/);
+    });
+    createProjectFromNetlist(machine(55), path, { force: true, keepBench: true });
+    read(path, (_, document) => assert.equal(document.metadata.workbench.cables['L|a_end|z_start'].clips[1].position.x, 55));                                       // as the machine says it now
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

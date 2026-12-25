@@ -559,12 +559,12 @@ export function cableInput(bench, cable, solids, angles = {}) {
     const end = (mount) => { const pose = place(mount.bodyId); const axis = unit(pose.turn(mount.axis)); return { at: add(add(pose.toRoom(mount.position), axis, mount.plugMm), pose.turn(mount.up || mount.axis), riseOf(mount, dress)), axis, bodyId: mount.bodyId }; };
     return {
         lengthMm: own?.lengthMm ?? cable.lengthMm ?? 0, diameterMm: dress.diameterMm, bendRadiusMm: dress.bendRadiusMm,
-        straightMm: bench.settings.straightMm, a: end(a), b: end(b), clips: (own?.clips || []).map((clip) => place(clip.bodyId).toRoom(clip.position)), solids, gravity: bench.settings.gravity,
+        straightMm: own?.straightMm ?? bench.settings.straightMm, a: end(a), b: end(b), clips: (own?.clips || []).map((clip) => place(clip.bodyId).toRoom(clip.position)), solids: own?.held ? [] : solids, gravity: bench.settings.gravity,
     };
 }
 /** Everything the bench can tell about one cable. `sweep`: also with every hinge in all its positions. */
 export function testCable(bench, cable, grids, options = {}) {
-    const solids = solidsOf(bench, grids), input = cableInput(bench, cable, solids);
+    const held = Boolean(bench.cables[cable.key]?.held), solids = held ? [] : solidsOf(bench, grids), input = cableInput(bench, cable, solids);
     if (!input)
         return null;
     const nameA = cable.nameA || cable.a, nameB = cable.nameB || cable.b, findings = [];
@@ -574,9 +574,9 @@ export function testCable(bench, cable, grids, options = {}) {
     const mm = (value) => `${Math.round(value)} mm`;
     if (given === null)
         findings.push({ level: 'warning', text: `No length entered: it needs ${mm(need.lengthMm)}.` });
-    else if (spare < -Math.max(0.5, given * 0.005))
+    else if (spare < -Math.max(held ? 2 : 0.5, given * (held ? 0.02 : 0.005)))
         findings.push({ level: 'error', text: `Too short by ${mm(-spare)}: ${mm(given)} given, ${mm(need.lengthMm)} needed.` });
-    else if (spare < need.lengthMm * bench.settings.sparePercent / 100)
+    else if (!held && spare < need.lengthMm * bench.settings.sparePercent / 100)
         findings.push({ level: 'warning', text: `Only ${mm(Math.max(0, spare))} spare: ${bench.settings.sparePercent} % of ${mm(need.lengthMm)} is wanted.` });
     const bend = Math.min(smallestBend(shape.points), 1e6);
     if (bend < input.bendRadiusMm * 0.85 && !(spare !== null && spare < 0))

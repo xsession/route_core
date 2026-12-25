@@ -474,6 +474,12 @@ export function smallestBend(points, _straightMm = 0) {
     return least;
 }
 /** The body a cable would have to go through to lie like this. Across an edge, a link may cut the corner. */
+/** A straight step of a cable that lies around an edge cuts the corner a little: in through one face, out through one that
+ * meets it. A cable that goes through a plate crosses two faces that look away from each other, through a skin one. */
+function cutsCorner(solid, p, q, diameterMm) {
+    const into = solid.crossed(p, q), from = solid.crossed(q, p);
+    return Boolean(into && from) && size(sub(into.at, from.at)) < 2 * diameterMm && dot(into.out, from.out) > -0.5;
+}
 function through(points, solids, diameterMm, straightMm) {
     let along = 0;
     const total = pathLength(points);
@@ -483,7 +489,7 @@ function through(points, solids, diameterMm, straightMm) {
         if (along - step < straightMm || along > total - straightMm)
             continue;
         for (const solid of solids)
-            if ((solid.crossed(p, q)?.deep ?? 0) > step || (solid.near(q, diameterMm)?.gap ?? 1) < -diameterMm / 2)
+            if (((solid.crossed(p, q)?.deep ?? 0) > step && !cutsCorner(solid, p, q, diameterMm)) || (solid.near(q, diameterMm)?.gap ?? 1) < -diameterMm / 2)
                 return solid.bodyId;
     }
     return null;
@@ -643,6 +649,57 @@ export function matedLength(parts, flat) {
     if (!parts?.plug)
         return null;
     return half ? Math.round((flat ? half.depthMm : half.heightMm) + parts.plug.heightMm * 0.4) : (!flat && parts.plug.matedMm) || Math.ceil(parts.plug.heightMm + 1);
+}
+export function socketsOf(bench) {
+    const taken = new Map(Object.entries(bench.mounts).filter(([, mount]) => mount.socket && mount.bodyId).map(([id, mount]) => [`${mount.bodyId} ${mount.socket}`, id]));
+    return bench.bodies.flatMap((body) => (body.sockets || []).map((socket) => ({ body, socket, taken: taken.get(`${body.id} ${socket.id}`) ?? null })));
+}
+/** The connector that a plug sits in. */
+export const socketOf = (bench, id) => { const mount = bench.mounts[id]; return mount?.socket ? socketsOf(bench).find((item) => item.body.id === mount.bodyId && item.socket.id === mount.socket) : undefined; };
+/** The connector that the drawing wires a plug to. */
+export const homeOf = (bench, id) => socketsOf(bench).find((item) => item.socket.plug === id);
+/** Does a plug go into a connector? If not, why; if so, whether it is the one the drawing means. */
+export function plugFits(plug, place, name = (id) => id, meant) {
+    const { socket, taken } = place, home = socket.plug === plug.id, mates = plug.parts?.mates || [], type = plug.parts?.plugMpn;
+    if (taken && taken !== plug.id)
+        return { ok: false, home, why: `${name(taken)} is in ${socket.name} already` };
+    if (home || (socket.mpn && mates.includes(socket.mpn)))
+        return { ok: true, home, why: home || !(socket.plug || meant) ? '' : `The drawing wires ${name(plug.id)} to ${meant ? meant.socket.name : 'another connector'}, not to ${socket.name}: its pins may carry other signals` };
+    if (!type)
+        return { ok: false, home, why: `${name(plug.id)} has no part number, so nobody knows whether it goes into ${socket.name}` };
+    if (!socket.mpn)
+        return { ok: false, home, why: `${socket.name} has no part number, so nobody knows what goes into it` };
+    return { ok: false, home, why: `${type} does not go into ${socket.name} (${socket.mpn})` };
+}
+/** Pushes a plug into a connector of a board. `half` is the model of that connector. */
+export function plugIn(bench, id, { body, socket }, parts, half) {
+    const mount = { bodyId: body.id, socket: socket.id, position: { ...socket.position }, axis: { ...socket.axis }, up: { ...socket.up }, plugMm: 15 }, flat = liesFlat(mount);
+    mount.plugMm = matedLength({ ...(parts?.plug ? { plug: parts.plug } : {}), ...(half ? { [flat ? 'side' : 'header']: half } : {}) }, flat) ?? 15;
+    if (socket.rollDeg)
+        mount.rollDeg = socket.rollDeg;
+    if (flat)
+        mount.riseMm = Math.max(parts?.plug?.depthMm || 0, half?.heightMm || 0) / 2 || 3;
+    return (bench.mounts[id] = mount);
+}
+/** Pulls a plug out: it stays before its connector, `gapMm` away. */
+export function pullOut(bench, id, parts, gapMm = 25) {
+    const mount = bench.mounts[id];
+    if (!mount?.socket)
+        return;
+    const { rollDeg, axis } = mount, plugMm = parts?.plug?.heightMm ?? 10, far = Math.max(0, mount.plugMm - plugMm) + gapMm;
+    bench.mounts[id] = { bodyId: mount.bodyId, position: add(add(mount.position, unit(axis), far), unit(mount.up || axis), liesFlat(mount) ? mount.riseMm || 0 : 0), axis, plugMm, ...(rollDeg ? { rollDeg } : {}) };
+}
+/** Puts every loose plug into the connector the drawing wires it to; how many went in. */
+export function plugAll(bench, connectors, halfOf) {
+    let done = 0;
+    for (const item of connectors) {
+        const home = homeOf(bench, item.id);
+        if (home && !home.taken) {
+            plugIn(bench, item.id, home, item.parts, halfOf(home.socket.mpn));
+            done += 1;
+        }
+    }
+    return done;
 }
 /** The cables of a drawing: the wires of one bundle between the same two connectors are one cable. */
 export function benchCables(document, config, library = new Map()) {

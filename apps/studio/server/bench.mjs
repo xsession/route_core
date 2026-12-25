@@ -1,8 +1,8 @@
 // The 3D bench of a new project, from the netlist's "bodies": each board at its size (or as its GLB model) on a table,
 // its connectors at the edge that looks to the other board, and a length for the cables that have none.
 import { readFileSync } from 'node:fs';
-import { benchCables, emptyWorkbench, lengthToCut, newPanel, testCable, vec } from '../public/js/workbench.js';
-import { catalogueCables } from './catalogue.mjs';
+import { benchCables, emptyWorkbench, lengthToCut, newPanel, plugIn, testCable, vec } from '../public/js/workbench.js';
+import { catalogueCables, catalogueParts } from './catalogue.mjs';
 
 const GAP = 150;                // between two boards, when no cable says how far they are
 const PLUG = 12;                // from a connector to where its wires leave, when its part is not known
@@ -21,6 +21,16 @@ function modelOf(project, item, warnings) {
     warnings.push(`the 3D model of ${item.name || item.id}: ${error.message}; a plain board stands for it`);
     return null;
   }
+}
+
+const FACES = { up: vec(0, 1, 0), left: vec(-1), right: vec(1), top: vec(0, 0, -1), bottom: vec(0, 0, 1) };
+/** The board's own connectors, from millimetres of its picture (from the top left corner) to places on the body. */
+function socketsOn(item, width, height, document) {
+  return (Array.isArray(item.sockets) ? item.sockets : []).filter((socket) => socket?.id && Number.isFinite(Number(socket.x_mm)) && Number.isFinite(Number(socket.y_mm))).map((socket) => ({
+    id: String(socket.id), name: String(socket.name || socket.id), ...(socket.mpn ? { mpn: String(socket.mpn) } : {}), position: vec(Number(socket.x_mm) - width / 2, 1.6, Number(socket.y_mm) - height / 2),
+    axis: { ...(FACES[socket.faces] || FACES.up) }, up: vec(0, 1, 0), ...(Number(socket.turn) ? { rollDeg: Number(socket.turn) } : {}),
+    ...(socket.plug && document.components[socket.plug] ? { plug: String(socket.plug) } : {}), ...(socket.drawn ? { drawn: true } : {}), ...(socket.assumed ? { assumed: true } : {}),
+  }));
 }
 
 /** Where a connector sits: at the edge towards the boards its cables go to; at the front when they go to both sides. */
@@ -59,6 +69,8 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
       const model = models && item.model ? modelOf(project, item, warnings) : null;
       const board = { ...newPanel(bench, width, height), id, name: String(item.name || item.id), color: '#14603f', panel: { width, height, thickness: 1.6, cutouts: [] } };
       if (model) { delete board.panel; Object.assign(board, { color: '#9aa8ba', model }); }
+      const sockets = socketsOn(item, width, height, document);
+      if (sockets.length) board.sockets = sockets;
       board.position = vec(x + width / 2, FEET, z + height / 2);
       bench.bodies.push(board);
       sizes.set(id, { width, height });
@@ -77,8 +89,16 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
     const old = before.get(body.id);
     if (old) for (const key of ['position', 'rotationDeg', 'hinge', 'hidden', 'opacity']) if (old[key] !== undefined) body[key] = structuredClone(old[key]);
   }
+  // a plug that the netlist wires to a connector of the board sits in it
+  const catalogue = bench.bodies.some((body) => body.sockets) ? catalogueParts() : [], part = (mpn) => catalogue.find((one) => one.mpn === mpn);
+  for (const body of bench.bodies) for (const socket of body.sockets || []) {
+    if (!socket.plug) continue;
+    const plug = part(document.components[socket.plug].labels.partNumber)?.specs.model;
+    plugIn(bench, socket.plug, { body, socket }, plug ? { plug } : undefined, part(socket.mpn)?.specs.model || undefined);
+  }
   const edges = new Map();
   for (const [id, bodyId] of bodyOf) {
+    if (bench.mounts[id]) continue;
     const body = bench.bodies.find((item) => item.id === bodyId);
     const others = cables.filter((cable) => cable.a === id || cable.b === id).map((cable) => bodyOf.get(cable.a === id ? cable.b : cable.a)).map((other) => bench.bodies.find((item) => item.id === other)).filter((other) => other && other !== body);
     if (!others.length) continue;
@@ -92,7 +112,13 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
   if (kept) {
     bench.bodies.unshift(...[...before.values()].filter((body) => body.panel && !bench.bodies.some((item) => item.id === body.id) && !String(body.id).startsWith('body:')));
     const there = new Set(bench.bodies.map((body) => body.id));
-    for (const [id, mount] of Object.entries(kept.mounts || {})) if (document.components[id] && there.has(mount.bodyId)) bench.mounts[id] = mount;
+    for (const [id, mount] of Object.entries(kept.mounts || {})) {
+      if (!document.components[id] || (mount.bodyId && !there.has(mount.bodyId))) continue;
+      const home = bench.mounts[id]?.socket, sockets = bench.bodies.find((body) => body.id === mount.bodyId)?.sockets || [];
+      if (mount.socket && !sockets.some((socket) => socket.id === mount.socket)) continue;            // that connector is gone
+      if (home && !before.get(bench.mounts[id].bodyId)?.sockets) continue;                            // the old bench knew no connectors
+      bench.mounts[id] = mount;
+    }
     const keys = new Set(cables.map((cable) => cable.key));
     for (const [key, cable] of Object.entries(kept.cables || {})) if (keys.has(key)) bench.cables[key] = { ...cable, clips: (cable.clips || []).filter((clip) => !clip.bodyId || there.has(clip.bodyId)) };
     Object.assign(bench.settings, kept.settings);
@@ -101,11 +127,18 @@ export function arrangeBench(project, document, netlist, { kept = null, models =
   }
 
   let estimated = 0;
+  // a board with a 3D model is here its outline: the page has the model itself
+  const solid = { ...bench, bodies: bench.bodies.map((body) => (sizes.has(body.id) && !body.panel ? { ...body, model: undefined, panel: { ...sizes.get(body.id), thickness: 1.6, cutouts: [] } } : body)) };
   for (const cable of cables) {
     if (cable.lengthMm || !bench.mounts[cable.a] || !bench.mounts[cable.b]) continue;
-    const report = testCable(bench, cable, new Map(), { sweep: false });
+    const report = testCable(solid, cable, new Map(), { sweep: false });
     if (!report) continue;
-    const lengthMm = lengthToCut(report, bench.settings.sparePercent, config.setLengthStepMm);
+    const least = lengthToCut(report, bench.settings.sparePercent, config.setLengthStepMm), step = Math.max(10, config.setLengthStepMm || 0);
+    let lengthMm = least;                       // long enough is not all: a stiff or flat cable may need more to bend gently
+    for (let k = 0; k < 8; k += 1) {
+      const tried = testCable(solid, { ...cable, lengthMm: least + k * step }, new Map(), { sweep: false });
+      if (!tried.findings.some((item) => item.level === 'error')) { lengthMm = least + k * step; break; }
+    }
     // the same number twice: once a person enters or takes another length, it is no estimate any more
     for (const id of cable.wireIds) document.wires[id].metadata = { ...(document.wires[id].metadata || {}), lengthMm, estimatedLengthMm: lengthMm };
     estimated += 1;

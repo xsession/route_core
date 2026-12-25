@@ -21,6 +21,8 @@
 // "core": { "id", "label", "color", "stripe", "gauge_awg", "size_mm2" } }; wires with the same tag are one cable. The BOM of the harness (POST /api/bom/NAME/harness)
 // reads them.
 // "bodies" puts boards on the 3D bench: [{ "id", "name", "width_mm", "height_mm", "components": ["A1"], "model": "a1.glb" }].
+// "sockets" of a body are the board's connectors: [{ "id": "J1", "name", "mpn", "x_mm", "y_mm", "faces": "up", "turn": 0, "plug": "P1" }],
+// from the top left corner; "faces": up, left, right, top or bottom (where the plug comes out). "plug" is the component plugged in.
 // Their cables get the length they need there when the netlist has none. Only this script reads the "model" files.
 // kind: connector, device, passive, terminal-point, ... (device when absent). side: west, east, north, south.
 // class: an electrical class of the editor (unknown when absent). Positions are in layout units; components

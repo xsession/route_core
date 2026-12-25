@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createProjectFromNetlist } from '../scripts/import-netlist.mjs';
 import { ProjectDatabase } from '../apps/studio/server/project-database.mjs';
+import { pullOut } from '../apps/studio/public/js/workbench.js';
 import { validateProject } from '../apps/studio/server/design-rules.mjs';
 
 const pins = [{ id: '1' }, { id: '2' }];
@@ -74,5 +75,27 @@ test('a model file is read only when the caller allows it, and a bad one leaves 
     const report = createProjectFromNetlist(netlist(bad), path, { force: true, models: true });
     assert.match(report.warnings[0], /not a GLB file/);
     assert.equal(left().panel.width, 60);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('a plug sits in the connector of its board; pulled out by hand it stays out', () => {
+  const home = mkdtempSync(join(tmpdir(), 'routecore-bench-')), path = join(home, 'bench.routecore');
+  const list = (sockets = true) => { const made = netlist(); if (sockets) made.bodies[0].sockets = [{ id: 'J1', name: 'J1 valve', mpn: 'B3B-XH-A', x_mm: 10, y_mm: 90, plug: 'A' }, { id: 'J2', x_mm: 50, y_mm: 95, faces: 'bottom', assumed: true }, { id: 'bad' }]; return made; };
+  const bench = () => read(path, (_, document) => document.metadata.workbench);
+  try {
+    createProjectFromNetlist(list(false), path);
+    createProjectFromNetlist(list(), path, { force: true, keepBench: true });                    // the old bench knew no connectors
+    let { bodies, mounts } = bench();
+    const board = bodies.find((body) => body.id === 'body:a');
+    assert.deepEqual(board.sockets.map((socket) => [socket.id, socket.position, socket.axis, socket.plug]), [['J1', { x: -20, y: 1.6, z: 40 }, { x: 0, y: 1, z: 0 }, 'A'], ['J2', { x: 20, y: 1.6, z: 45 }, { x: 0, y: 0, z: 1 }, undefined]]);
+    assert.deepEqual([mounts.A.socket, mounts.A.position, mounts.B.socket], ['J1', { x: -20, y: 1.6, z: 40 }, undefined]);
+    const editor = new ProjectDatabase(path);
+    try {
+      const { modelId, pageId, viewKind, document } = editor.loadEditorDocument({});
+      pullOut(document.metadata.workbench, 'A');
+      editor.saveEditorDocument({ modelId, pageId, viewKind, document, selectedEntities: [], reason: 'unplug' });
+    } finally { editor.close(); }
+    createProjectFromNetlist(list(), path, { force: true, keepBench: true });
+    assert.equal(bench().mounts.A.socket, undefined);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

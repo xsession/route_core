@@ -106,11 +106,13 @@ export class ConnectorHalves {
         return found.some(Boolean);
     }
 }
+/** The model of the board's half with this part number. */
+export const halfOf = (parts, mpn) => (parts?.sideMpn === mpn ? parts.side : parts?.headerMpn === mpn ? parts.header : undefined);
 /** Sorts a connector and what it mates with into the plug, the header that stands and the one that lies on the board. */
 export function halvesOf(part) {
     if (part.kind !== 'connector')
         return null;
-    const halves = {};
+    const halves = { mates: [...new Set([...(part.mates || []), ...(part.mateParts || []).map((mate) => mate.mpn)])] };
     for (const one of [part, ...(part.mateParts || [])]) {
         const model = one.specs.model;
         if (!model)

@@ -212,3 +212,40 @@ test('an FFC between two circuit boards: lying connectors, contacts, no way over
   bench.mounts.B.axis = wb.vec(0, 0, -1);
   assert.match(wb.testCable(bench, { ...cable, lengthMm: 100 }, none).findings.map((f) => f.text).join(), /FFC would have to bend on its edge/);
 });
+
+/** The skin of a box as triangles, its middle at (x, y, z). */
+const boxSkin = (x, y, z, w, h, d) => {
+  const out = [], at = (i, j, k) => [x + i * w / 2, y + j * h / 2, z + k * d / 2];
+  for (const s of [-1, 1]) for (const face of [(a, b) => at(s, a, b), (a, b) => at(a, s, b), (a, b) => at(a, b, s)]) out.push(...face(-1, -1), ...face(1, -1), ...face(1, 1), ...face(-1, -1), ...face(1, 1), ...face(-1, 1));
+  return new Float32Array(out);
+};
+
+test('a cable that bends around the edge of a model touches it; one through its middle goes through', () => {
+  const board = { ...panel('board', 100, 60), panel: undefined, model: { assetId: 'm', name: 'm' } }, grids = new Map([['board', new wb.TriangleGrid(boxSkin(0, 0.8, 0, 100, 1.6, 60))]]);
+  const bench = (b) => ({ ...wb.emptyWorkbench(), bodies: [board], mounts: { A: { bodyId: 'board', position: wb.vec(40, 1.6, 0), axis: wb.vec(0, 1, 0), plugMm: 12 }, B: b } });
+  const pierced = (mounts, lengthMm) => wb.testCable(bench(mounts), { key: 'c', a: 'A', b: 'B', lengthMm, diameterMm: 0.9, bendRadiusMm: 5, wireIds: [] }, grids, { sweep: false }).findings.some((item) => item.text.startsWith('It goes through'));
+  for (const lengthMm of [130, 160, 166, 178]) assert.equal(pierced({ bodyId: null, position: wb.vec(90, -10, 0), axis: wb.vec(0, 1, 0), plugMm: 12 }, lengthMm), false, `${lengthMm} mm`);
+  assert.equal(pierced({ bodyId: null, position: wb.vec(40, -40, 0), axis: wb.vec(0, -1, 0), plugMm: 12 }, 66), true, 'straight down through the board');
+});
+
+test('plugs and the connectors of a board: what fits, plugging in, pulling out', () => {
+  const xh = { plugMpn: 'XHP-3', mates: ['B3B-XH-A'], plug: { form: 'plug', widthMm: 10, heightMm: 9, depthMm: 6 } }, half = { form: 'header', widthMm: 10, heightMm: 7, depthMm: 6, matedMm: 10 };
+  const socket = (id, mpn, more = {}) => ({ id, name: id, mpn, position: wb.vec(0, 1.6, 0), axis: wb.vec(0, 1, 0), up: wb.vec(0, 1, 0), ...more });
+  const bench = { ...wb.emptyWorkbench(), bodies: [panel('board', 100, 60, { sockets: [socket('J1', 'B3B-XH-A', { plug: 'P1' }), socket('J2', 'B3B-XH-A'), socket('J3', 'B3B-PH-K-S'), socket('J4', undefined, { plug: 'P4' })] })], mounts: {} };
+  const P1 = { id: 'P1', name: 'P1', parts: xh }, at = (id) => wb.socketsOf(bench).find((item) => item.socket.id === id), home = wb.homeOf(bench, 'P1');
+  assert.equal(home.socket.id, 'J1');
+  assert.deepEqual(wb.plugFits(P1, at('J1'), undefined, home), { ok: true, home: true, why: '' });
+  const spare = wb.plugFits(P1, at('J2'), undefined, home);
+  assert.ok(spare.ok && !spare.home && spare.why.includes('to J1, not to J2'));
+  assert.deepEqual([wb.plugFits(P1, at('J3')).ok, wb.plugFits(P1, at('J3')).why], [false, 'XHP-3 does not go into J3 (B3B-PH-K-S)']);
+  assert.ok(wb.plugFits({ id: 'P4' }, at('J4')).ok, 'the drawing says so');
+  assert.equal(wb.plugFits({ id: 'P9' }, at('J2')).ok, false);
+  assert.equal(wb.plugAll(bench, [P1, { id: 'P9' }], () => half), 1);
+  assert.equal(wb.socketOf(bench, 'P1').socket.id, 'J1');
+  close(bench.mounts.P1.plugMm, wb.matedLength({ plug: xh.plug, header: half }, false), 1e-9);
+  assert.ok(wb.plugFits({ id: 'P2', parts: xh }, at('J1')).why.includes('P1 is in J1 already'));
+  const seated = bench.mounts.P1.position.y;
+  wb.pullOut(bench, 'P1', xh);
+  assert.equal(wb.socketOf(bench, 'P1'), undefined);
+  assert.ok(bench.mounts.P1.position.y > seated + 20 && at('J1').taken === null);
+});

@@ -8,8 +8,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { escapeAttribute, escapeHtml } from './dom.js';
 import { cableGeometry } from './workbench-cable.js';
 import {
-  add, alongCable, cableInput, matedLength, dressOf, layFlat, liesFlat, newBoard, riseOf, wideOf, widthsAlong, emptyWorkbench, lengthToCut, mountDevices, newId, newPanel, panelDxf, placeConnectors, poseOf, readStl, settleCable, size, solidsOf, sub, TriangleGrid, unit,
-  type BenchCable, type BenchConnector, type CableReport, type Dress, type ModelAsset, type Vec, type WorkbenchBody, type WorkbenchDocument, type WorkbenchMount,
+  add, alongCable, cableInput, matedLength, dressOf, layFlat, liesFlat, newBoard, riseOf, wideOf, widthsAlong, emptyWorkbench, lengthToCut, mountDevices, newId, newPanel, homeOf, panelDxf, placeConnectors, plugAll, plugFits, plugIn, poseOf, pullOut, readStl, settleCable, size, socketOf, socketsOf, solidsOf, sub, TriangleGrid, unit,
+  type BenchCable, type BenchConnector, type BoardSocket, type SocketPlace, type CableReport, type Dress, type ModelAsset, type Vec, type WorkbenchBody, type WorkbenchDocument, type WorkbenchMount,
 } from './workbench.js';
 
 import type { PlateRules, RailDevice } from './workbench.js';
@@ -40,6 +40,8 @@ const v3 = (p: Vec): THREE.Vector3 => new THREE.Vector3(p.x, p.y, p.z);
 const plain = (p: THREE.Vector3): Vec => ({ x: p.x, y: p.y, z: p.z });
 const half = (value: number): number => Math.round(value * 2) / 2;
 const snapped = (p: Vec): Vec => ({ x: half(p.x), y: Math.round(p.y * 100) / 100, z: half(p.z) });
+/** A plug held this far before its connector shows that letting go pushes it in; and how near, in pixels of the screen, the pointer has to come. */
+const READY_MM = 9, SNAP_PX = 42;
 const mm = (value: number | null | undefined): string => (value === null || value === undefined ? '—' : `${Math.round(value)} mm`);
 const AXES: Array<[string, Vec]> = [['+X', { x: 1, y: 0, z: 0 }], ['−X', { x: -1, y: 0, z: 0 }], ['+Y', { x: 0, y: 1, z: 0 }], ['−Y', { x: 0, y: -1, z: 0 }], ['+Z', { x: 0, y: 0, z: 1 }], ['−Z', { x: 0, y: 0, z: -1 }]];
 
@@ -57,6 +59,11 @@ export class WorkbenchView {
   private readonly mounts = new Map<string, THREE.Group>();
   private readonly tubes = new Map<string, THREE.Group>();
   private readonly clips = new Map<string, THREE.Mesh>();
+  /** The connectors on the boards, each with a mark that shows whether the plug in hand goes in. */
+  private readonly sockets = new Map<string, { group: THREE.Group; mark: THREE.Mesh; label: THREE.Object3D }>();
+  private halves: ReadonlyMap<string, PartModel> = new Map();
+  /** A plug on its way into or out of its connector: how far it is drawn from its place. */
+  private readonly sliding = new Map<string, number>();
   private readonly grids = new Map<string, TriangleGrid>();
   private readonly models = new Map<string, Promise<THREE.Object3D>>();
   private readonly shapes = new Map<string, Vec[]>();
@@ -68,7 +75,9 @@ export class WorkbenchView {
   private readonly badge: HTMLElement;
   private selected: BenchSelection = null;
   private placing: string | null = null;
-  private press: { x: number; y: number; what: BenchSelection; at: Vec; folding: boolean; before: string } | null = null;
+  private press: { x: number; y: number; what: BenchSelection; at: Vec; folding: boolean; before: string; ready?: SocketPlace; said?: string } | null = null;
+  /** The arrows were asked for on a plug, which is otherwise moved by hand. */
+  private arrows = false;
   private gizmoStart: { mount?: WorkbenchMount; quaternion: THREE.Quaternion; before: string } | null = null;
   private readonly worker = new Worker(new URL('./workbench-worker.js', import.meta.url), { type: 'module' });
   /** The cable being tried; every question has a number, so that a late answer is known as such. */
@@ -87,7 +96,7 @@ export class WorkbenchView {
     this.bar = document.createElement('div');
     this.bar.className = 'bench-bar';
     this.bar.innerHTML = `<button data-bench="panel" title="A flat plate: a front panel, a back plate, a door">+ Panel</button><button data-bench="pcb" title="A bare circuit board, 1.6 mm">+ PCB</button><button data-bench="cabinet" title="A mounting plate with rails and the devices of the drawing set on them">+ Cabinet plate</button><button data-bench="model" title="A .glb or .stl model: an enclosure, a frame, a machine">+ Model</button><button data-bench="board" title="A board of the embeddyn Lab, with its parts">+ Lab board</button>
-      <i></i><button data-bench="move" title="Move the selected thing (G)">Move</button><button data-bench="turn" title="Turn the selected thing (R)">Turn</button><button data-bench="place" title="Click where the selected connector shall sit; it looks out of that surface (P)">Place connector</button>
+      <i></i><button data-bench="move" title="Move the selected thing (G)">Move</button><button data-bench="turn" title="Turn the selected thing (R)">Turn</button><button data-bench="plug" title="Push the selected plug into its connector, or all plugs when none is selected (I). By hand: drag a plug to a green connector and let go">Plug in</button><button data-bench="unplug" title="Pull the selected plug out (U). By hand: drag it away">Unplug</button><button data-bench="place" title="Click where the selected connector shall sit; it looks out of that surface (P)">Place connector</button>
       <i></i><button data-bench="gravity" title="Let the cables hang">Gravity</button><button data-bench="retest" title="Lay every cable anew and test it">Test all</button>
       <i></i><button data-bench="view-top">Top</button><button data-bench="view-front">Front</button><button data-bench="view-side">Side</button><button data-bench="fit" title="Show everything (F)">Fit</button>`;
     this.badge = document.createElement('div');
@@ -117,7 +126,7 @@ export class WorkbenchView {
     canvas.addEventListener('pointerdown', (event) => this.pointerDown(event), true);        // before the orbit takes it
     canvas.addEventListener('pointermove', (event) => this.pointerMove(event));
     canvas.addEventListener('pointerup', (event) => this.pointerUp(event));
-    canvas.addEventListener('dblclick', (event) => { const hit = this.pick(event); if (hit?.what?.kind === 'cable') this.hold(hit.what.id, hit.at); });
+    canvas.addEventListener('dblclick', (event) => { const hit = this.pick(event); if (hit?.what?.kind === 'cable') this.hold(hit.what.id, hit.at); else if (hit?.what?.kind === 'connector' && this.isPlug(hit.what.id)) void this.act(this.bench.mounts[hit.what.id]?.socket ? 'unplug' : 'plug', ''); });
     host.addEventListener('contextmenu', (event) => { event.preventDefault(); event.stopPropagation(); if (this.cancel()) return; const hit = this.pick(event); this.select(hit?.what || null); this.on.menu(event.clientX, event.clientY, this.menuFor(hit?.at)); });
     this.bar.addEventListener('click', (event) => { const name = (event.target as Element).closest<HTMLElement>('[data-bench]')?.dataset.bench; if (name) void this.act(name, ''); });
     new ResizeObserver(() => this.resize()).observe(host);
@@ -128,9 +137,10 @@ export class WorkbenchView {
 
   // --- what it shows ------------------------------------------------------------------------------------------------------
 
-  public open(bench: WorkbenchDocument | undefined, cables: BenchCable[], connectors: BenchConnector[], fit = false): void {
+  public open(bench: WorkbenchDocument | undefined, cables: BenchCable[], connectors: BenchConnector[], fit = false, halves: ReadonlyMap<string, PartModel> = new Map()): void {
     const next = bench ? structuredClone(bench) : emptyWorkbench(), same = JSON.stringify(next) === JSON.stringify(this.bench);
-    const wires = JSON.stringify(cables) !== JSON.stringify(this.cables), other = JSON.stringify(connectors.map((item) => item.parts)) !== JSON.stringify(this.connectors.map((item) => item.parts));
+    const wires = JSON.stringify(cables) !== JSON.stringify(this.cables), other = JSON.stringify(connectors.map((item) => item.parts)) !== JSON.stringify(this.connectors.map((item) => item.parts)) || [...halves.keys()].join() !== [...this.halves.keys()].join();
+    this.halves = halves;
     this.cables = cables;
     this.connectors = connectors;
     this.bench = next;
@@ -150,6 +160,8 @@ export class WorkbenchView {
 
   private rebuild(): void {
     for (const map of [this.bodies, this.mounts, this.tubes, this.clips]) { for (const item of map.values()) this.drop(item); map.clear(); }
+    for (const { group } of this.sockets.values()) this.drop(group);
+    this.sockets.clear();
     this.grids.clear();
     this.modelsKnown = false;
     this.notes.clear();
@@ -200,6 +212,7 @@ export class WorkbenchView {
         this.draw();
       }).catch((error: unknown) => { this.notes.set(body.id, error instanceof Error ? error.message : String(error)); this.on.status(`${body.name} could not be read: ${this.notes.get(body.id)}`, true); this.showPanel(); });
     }
+    for (const socket of body.sockets || []) this.drawSocket(body, socket);
     this.placeBody(body);
   }
   private paint(color: string, opacity = 1): THREE.MeshStandardMaterial { return new THREE.MeshStandardMaterial({ color, roughness: 0.65, metalness: 0.15, transparent: opacity < 1, opacity, side: THREE.DoubleSide }); }
@@ -238,11 +251,106 @@ export class WorkbenchView {
     if (!group) return;
     group.matrix.makeBasis(v3(pose.turn({ x: 1, y: 0, z: 0 })), v3(pose.turn({ x: 0, y: 1, z: 0 })), v3(pose.turn({ x: 0, y: 0, z: 1 }))).setPosition(v3(pose.toRoom({ x: 0, y: 0, z: 0 })));
     group.updateMatrixWorld(true);
+    for (const socket of body.sockets || []) {
+      const drawn = this.sockets.get(`${body.id} ${socket.id}`)?.group, axis = v3(unit(pose.turn(socket.axis))), wide = v3(pose.turn(wideOf({ ...socket, bodyId: body.id, plugMm: 0 })));
+      if (!drawn) continue;
+      drawn.position.copy(v3(pose.toRoom(socket.position)));
+      drawn.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(wide, axis, wide.clone().cross(axis)));
+      drawn.visible = !body.hidden;
+    }
+  }
+
+  // --- plugs and the boards' connectors -----------------------------------------------------------------------------------
+
+  private halfOf(mpn: string | undefined): PartModel | undefined { return mpn ? this.halves.get(mpn) : undefined; }
+  /** How much room a board's connector takes: along its row, along its axis, across. */
+  private roomOf(socket: BoardSocket): [number, number, number] {
+    const half = this.halfOf(socket.mpn), flat = liesFlat({ ...socket, bodyId: null, plugMm: 0 });
+    return half ? (flat ? [half.widthMm, half.depthMm, half.heightMm] : [half.widthMm, half.heightMm, half.depthMm]) : [10, 7, 6];
+  }
+  private drawSocket(body: WorkbenchBody, socket: BoardSocket): void {
+    const key = `${body.id} ${socket.id}`, old = this.sockets.get(key), half = this.halfOf(socket.mpn), flat = liesFlat({ ...socket, bodyId: null, plugMm: 0 }), [wide, long, across] = this.roomOf(socket), group = new THREE.Group();
+    if (old) this.drop(old.group);
+    if (half && !socket.drawn) {
+      const mesh = buildModel(half);
+      group.add(new THREE.Mesh(this.geometryOf([flat ? moved(mesh, ([x, y, z], direction) => (direction ? [-x, z, y] : [-x, z + half.depthMm / 2, y])) : mesh]), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 })));
+    }
+    const mark = new THREE.Mesh(new THREE.BoxGeometry(wide + 2, long + 2, across + 2), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.45, depthWrite: false, depthTest: false })), label = this.label(socket.name, long + 45);
+    mark.position.set(0, long / 2, flat ? across / 2 : 0);
+    mark.add(new THREE.LineSegments(new THREE.EdgesGeometry(mark.geometry), new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false })));
+    mark.renderOrder = mark.children[0]!.renderOrder = 4;                       // seen through what lies over it
+    mark.visible = label.visible = false;
+    group.add(mark, label);
+    this.sockets.set(key, { group, mark, label });
+    this.scene.add(group);
+  }
+  /** Is it a plug that belongs in a connector on this bench, or goes into one? */
+  private isPlug(id: string): boolean { const item = this.connectors.find((one) => one.id === id); return Boolean(item) && socketsOf(this.bench).some((place) => { const fit = plugFits(item!, { ...place, taken: null }); return fit.ok; }); }
+  private fits(id: string): Array<{ place: SocketPlace; fit: ReturnType<typeof plugFits> }> {
+    const item = this.connectors.find((one) => one.id === id);
+    return item ? socketsOf(this.bench).filter((place) => !place.body.hidden).map((place) => ({ place, fit: plugFits(item, place, (other) => this.nameOf(other), homeOf(this.bench, id)) })) : [];
+  }
+  /** Marks the connectors for the plug in hand: green where it goes in, brightest where the drawing wants it, red where not. */
+  private showMarks(id: string | null, ready?: SocketPlace): void {
+    const states = new Map(id ? this.fits(id).map(({ place, fit }) => [`${place.body.id} ${place.socket.id}`, fit]) : []);
+    for (const [key, { mark, label }] of this.sockets) {
+      const fit = states.get(key), paint = mark.material as THREE.MeshBasicMaterial;
+      mark.visible = Boolean(fit);
+      const aimed = ready && key === `${ready.body.id} ${ready.socket.id}`;
+      label.visible = Boolean(fit?.ok && (ready ? aimed : fit.home));            // one name: more would hide the marks
+      if (fit) { paint.color.set(fit.ok ? (fit.home ? 0x16a34a : 0xa3e635) : 0xef4444); paint.opacity = aimed ? 0.85 : fit.ok ? 0.6 : 0.3; }
+    }
+    this.draw();
+  }
+  /** The board connector nearest to the pointer; one that the plug does not go into only when the pointer is right on it. */
+  private socketAt(id: string, event: { clientX: number; clientY: number }): { place: SocketPlace; fit: ReturnType<typeof plugFits> } | null {
+    const box = this.renderer.domElement.getBoundingClientRect(), near: Array<{ gap: number; place: SocketPlace; fit: ReturnType<typeof plugFits> }> = [];
+    this.camera.updateMatrixWorld();
+    for (const { place, fit } of this.fits(id)) {
+      const pose = poseOf(place.body), long = this.roomOf(place.socket)[1], spots = [0, long, long + 15].map((far) => v3(pose.toRoom(add(place.socket.position, place.socket.axis, far))).project(this.camera));
+      const gap = Math.min(...spots.map((p) => (p.z > 1 ? Infinity : Math.hypot((p.x + 1) / 2 * box.width + box.left - event.clientX, (1 - p.y) / 2 * box.height + box.top - event.clientY))));
+      if (gap < (fit.ok ? SNAP_PX : SNAP_PX / 2)) near.push({ gap, place, fit });
+    }
+    return near.sort((a, b) => a.gap - b.gap)[0] || null;
+  }
+  /** Pushes a plug in, seen to slide home. */
+  private push(id: string, place: SocketPlace): void {
+    const item = this.connectors.find((one) => one.id === id), fit = item && plugFits(item, place, (other) => this.nameOf(other), homeOf(this.bench, id));
+    if (!item || !fit) return;
+    if (!fit.ok) { this.on.status(`${fit.why}.`, true); return; }
+    plugIn(this.bench, id, place, item.parts, this.halfOf(place.socket.mpn));
+    this.arrows = false;
+    this.selected = { kind: 'connector', id };
+    this.drawConnector(item);
+    this.showMarks(null);
+    this.paintSelection();
+    this.commit('plug in on the 3D bench');
+    this.slide(id, READY_MM);
+    this.on.status(fit.why ? `${item.name} is in ${place.socket.name} on ${place.body.name}. ${fit.why}.` : `${item.name} is plugged into ${place.socket.name} on ${place.body.name}.`, Boolean(fit.why));
+  }
+  private pull(id: string): void {
+    const item = this.connectors.find((one) => one.id === id), place = socketOf(this.bench, id);
+    if (!item || !place) return;
+    const before = this.bench.mounts[id]!.plugMm;
+    pullOut(this.bench, id, item.parts);
+    this.drawConnector(item);
+    this.commit('unplug on the 3D bench');
+    this.slide(id, -Math.max(0, before));
+    this.on.status(`${item.name} is out of ${place.socket.name}. Drag it to a green connector to plug it in.`);
+  }
+  private slide(id: string, from: number): void {
+    const start = performance.now(), step = (): void => {
+      const part = Math.min(1, (performance.now() - start) / 260);
+      if (part < 1) { this.sliding.set(id, from * (1 - part * part)); window.setTimeout(step, 16); } else this.sliding.delete(id);
+      this.placeConnector(id);
+      this.draw();
+    };
+    step();
   }
   private drawConnector(item: BenchConnector): void {
     const old = this.mounts.get(item.id);
     if (old) this.drop(old);
-    const mount = this.bench.mounts[item.id]!, group = new THREE.Group(), dress = this.dressAt(item.id), ffc = dress?.look === 'ffc', rise = dress ? riseOf(mount, dress) : 0, real = this.realParts(item, mount, dress);
+    const mount = this.bench.mounts[item.id]!, group = new THREE.Group(), dress = this.dressAt(item.id), ffc = dress?.look === 'ffc', rise = dress ? riseOf(mount, dress) : 0, plug = Boolean(mount.socket) || this.isPlug(item.id), real = this.realParts(item, mount, dress);
     let house: THREE.Mesh;
     if (real) {
       house = new THREE.Mesh(real, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }));
@@ -255,7 +363,10 @@ export class WorkbenchView {
     }
     const way = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, mount.plugMm, rise), ffc ? 10 : 22, 0x34d399, ffc ? 3 : 7, ffc ? 2.5 : 5);
     way.traverse((part) => { part.raycast = () => undefined; });
-    group.add(house, way, this.label(item.name, mount.plugMm + 30));
+    way.visible = !plug;
+    const name = this.label(item.name, mount.plugMm + (plug ? 12 : 30));
+    if (plug) { Reflect.deleteProperty(name, 'raycast'); group.userData.handle = name; }                                    // a small plug is held by its name
+    group.add(house, way, name);
     this.mounts.set(item.id, group);
     this.scene.add(group);
     this.placeConnector(item.id);
@@ -270,7 +381,7 @@ export class WorkbenchView {
       meshes.push(flat ? lying(buildModel(model), model.depthMm / 2) : moved(buildModel({ ...model, heightMm: mount.plugMm, depthMm: 3 }), (p) => p));
     } else {
       if (!parts?.plug && !parts?.header && !parts?.side) return null;
-      const half = flat ? parts.side : parts.header, plug = parts.plug;
+      const half = mount.socket || this.isPlug(item.id) ? undefined : flat ? parts.side : parts.header, plug = parts.plug;           // the board has its half already
       if (half) meshes.push(flat ? lying(buildModel(half), half.depthMm / 2) : buildModel(half));
       if (plug) {
         const start = mount.plugMm - plug.heightMm, middle = dress ? riseOf(mount, dress) : plug.depthMm / 2;
@@ -278,6 +389,9 @@ export class WorkbenchView {
       }
       if (!meshes.length) return null;
     }
+    return this.geometryOf(meshes);
+  }
+  private geometryOf(meshes: Mesh[]): THREE.BufferGeometry {
     const mesh = joined(...meshes), geometry = new THREE.BufferGeometry(), paint = new THREE.Color();
     for (let k = 0; k < mesh.colors.length; k += 3) { paint.setRGB(mesh.colors[k]!, mesh.colors[k + 1]!, mesh.colors[k + 2]!, THREE.SRGBColorSpace); mesh.colors[k] = paint.r; mesh.colors[k + 1] = paint.g; mesh.colors[k + 2] = paint.b; }
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(mesh.positions, 3));
@@ -288,17 +402,17 @@ export class WorkbenchView {
   /** Gives a connector the length and height of its real parts, for the way it sits. */
   private fitToPart(id: string): void {
     const mount = this.bench.mounts[id], parts = this.connectors.find((item) => item.id === id)?.parts;
-    if (!mount || this.dressAt(id)?.look === 'ffc') return;
-    const length = matedLength(parts, liesFlat(mount));
+    if (!mount || mount.socket || this.dressAt(id)?.look === 'ffc') return;
+    const length = this.isPlug(id) && parts?.plug ? parts.plug.heightMm : matedLength(parts, liesFlat(mount));
     if (length !== null) mount.plugMm = length;
-    if (parts?.plug) mount.riseMm = Math.max(parts.plug.depthMm, liesFlat(mount) ? parts.side?.heightMm || 0 : 0) / 2;
+    if (parts?.plug) mount.riseMm = Math.max(parts.plug.depthMm, liesFlat(mount) && !this.isPlug(id) ? parts.side?.heightMm || 0 : 0) / 2;
   }
   /** What the library knows of a connector, for its panel. */
   private partRow(id: string, mount: WorkbenchMount): string {
     const parts = this.connectors.find((item) => item.id === id)?.parts;
     if (!parts) return '<div class="hint">Its part number is not in the library, so a plain block stands for it.</div>';
-    const flat = liesFlat(mount), length = matedLength(parts, flat), half = flat ? parts.sideMpn : parts.headerMpn;
-    return `<div class="hint">${escapeHtml([parts.plugMpn, half && `on ${half}`].filter(Boolean).join(' ') || 'From the library')}${flat && !parts.side && parts.plug ? ': no side-entry header is known for it' : ''}</div>${length !== null && Math.abs(length - mount.plugMm) > 0.05 ? `<div class="button-row"><button class="secondary-button" data-bench="fit-part">Take the part's ${length} mm</button></div>` : ''}`;
+    const flat = liesFlat(mount), length = mount.socket || this.isPlug(id) ? null : matedLength(parts, flat), half = mount.socket ? socketOf(this.bench, id)?.socket.mpn : this.isPlug(id) ? undefined : flat ? parts.sideMpn : parts.headerMpn;
+    return `<div class="hint">${escapeHtml([parts.plugMpn, half && `on ${half}`].filter(Boolean).join(' ') || 'From the library')}${flat && !mount.socket && !this.isPlug(id) && !parts.side && parts.plug ? ': no side-entry header is known for it' : ''}</div>${length !== null && Math.abs(length - mount.plugMm) > 0.05 ? `<div class="button-row"><button class="secondary-button" data-bench="fit-part">Take the part's ${length} mm</button></div>` : ''}`;
   }
   /** The cable that decides how a connector looks: the first on it. */
   private dressAt(id: string): Dress | undefined { const cable = this.cables.find((item) => item.a === id || item.b === id); return cable && dressOf(cable, this.bench.cables[cable.key]); }
@@ -309,10 +423,11 @@ export class WorkbenchView {
   }
   /** Sits a connector on a surface; one that lay flat, or has an FFC, lies flat there too. */
   private sit(id: string, body: string, position: Vec, out: Vec): void {
-    const before = this.bench.mounts[id], flat = before ? liesFlat(before) : this.dressAt(id)?.look === 'ffc', mount: WorkbenchMount = { ...before, plugMm: before?.plugMm ?? (this.dressAt(id)?.look === 'ffc' ? 5 : 15), bodyId: body, position, axis: out, up: out };
+    const before = this.bench.mounts[id], plug = this.isPlug(id), flat = plug || before ? plug || liesFlat(before!) : this.dressAt(id)?.look === 'ffc', mount: WorkbenchMount = { ...before, plugMm: before?.plugMm ?? (this.dressAt(id)?.look === 'ffc' ? 5 : 15), bodyId: body, position, axis: out, up: out };
+    delete mount.socket;
     this.bench.mounts[id] = mount;
     if (flat) layFlat(mount, this.otherEnd(id) || { x: 1000, y: 0, z: 0 });
-    if (!before) this.fitToPart(id);
+    if (!before || plug) this.fitToPart(id);
   }
   private label(text: string, high: number): THREE.Sprite {
     const canvas = document.createElement('canvas'), pen = canvas.getContext('2d')!;
@@ -336,7 +451,7 @@ export class WorkbenchView {
     const group = this.mounts.get(id), mount = this.bench.mounts[id];
     if (!group || !mount) return;
     const pose = poseOf(this.body(mount.bodyId)), axis = v3(unit(pose.turn(mount.axis)));
-    group.position.copy(v3(pose.toRoom(mount.position)));
+    group.position.copy(v3(pose.toRoom(mount.position))).addScaledVector(axis, this.sliding.get(id) || 0);
     const wide = v3(pose.turn(wideOf(mount)));
     group.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(wide, axis, wide.clone().cross(axis)));
     group.visible = !this.body(mount.bodyId)?.hidden;
@@ -485,12 +600,18 @@ export class WorkbenchView {
   }
   private pick(event: { clientX: number; clientY: number }): { what: BenchSelection; at: Vec } | null {
     this.aim(event);
+    this.scene.updateMatrixWorld();                                             // what was just rebuilt may not have been drawn yet
     let best: { distance: number; what: BenchSelection; at: Vec } | null = null;
     const look = (what: BenchSelection, item: THREE.Object3D, before = 0): void => {
       if (!item.visible) return;
       const hit = this.ray.intersectObject(item, true).find((found) => (found.object as THREE.Mesh).isMesh);
       if (hit && (!best || hit.distance - before < best.distance)) best = { distance: hit.distance - before, what, at: plain(hit.point) };
     };
+    for (const [id, item] of this.mounts) {
+      const hit = item.visible && item.userData.handle ? this.ray.intersectObject(item.userData.handle as THREE.Object3D, false)[0] : undefined;
+      if (hit && (!best || hit.distance < (best as { distance: number }).distance)) best = { distance: hit.distance, what: { kind: 'connector', id }, at: plain(item.position) };
+    }
+    if (best) return best;                                                      // names are drawn over everything
     for (const [id, item] of this.bodies) look({ kind: 'body', id }, item);
     for (const [id, item] of this.tubes) look({ kind: 'cable', id }, item, 2);                    // small things win over what they lie on
     for (const [id, item] of this.mounts) look({ kind: 'connector', id }, item, 3);
@@ -530,8 +651,10 @@ export class WorkbenchView {
         press.what = { kind: 'clip', cable, id: this.addClip(cable, press.at) };
       }
       this.selected = press.what;
+      if (press.what.kind === 'connector' && this.isPlug(press.what.id)) this.showMarks(press.what.id);
     }
     const on = this.surface(event), what = press.what;
+    if (what.kind === 'connector' && this.isPlug(what.id)) { this.carry(what.id, event, on, press); this.paintSelection(); return; }
     if (what.kind === 'connector') {
       if (!on) return;
       const mount = this.bench.mounts[what.id]!, pose = poseOf(on.body);
@@ -551,11 +674,35 @@ export class WorkbenchView {
     }
     this.paintSelection();
   }
+  /** A plug in the hand: it turns towards a connector it goes into, lies on what is under it, or hangs in the air. */
+  private carry(id: string, event: PointerEvent, on: ReturnType<WorkbenchView['surface']>, press: NonNullable<WorkbenchView['press']>): void {
+    const item = this.connectors.find((one) => one.id === id)!, near = this.socketAt(id, event);
+    const say = (text: string, bad = false): void => { if (press.said !== text) { press.said = text; if (text) this.on.status(text, bad); } };
+    const ready = near?.fit.ok ? near.place : undefined;
+    if (ready?.socket !== press.ready?.socket) this.showMarks(id, ready);
+    press.ready = ready;
+    if (press.ready) {
+      plugIn(this.bench, id, press.ready, item.parts, this.halfOf(press.ready.socket.mpn)).plugMm += READY_MM;
+      say(`Let go: ${item.name} goes into ${press.ready.socket.name} on ${press.ready.body.name}.${near!.fit.why ? ` ${near!.fit.why}.` : ''}`);
+    } else {
+      const mount = this.bench.mounts[id]!;
+      if (on) { const pose = poseOf(on.body); this.sit(id, on.body.id, snapped(pose.toBody(on.at)), this.square(pose.turnBack(on.out))); }
+      else {
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(this.camera.getWorldDirection(new THREE.Vector3()), v3(press.at)), at = this.ray.ray.intersectPlane(plane, new THREE.Vector3()), axis = poseOf(this.body(mount.bodyId)).turn(mount.axis), long = item.parts?.plug?.heightMm ?? 10;
+        if (at) this.bench.mounts[id] = { bodyId: null, position: snapped(add(plain(at), axis, -long / 2)), axis, plugMm: long, ...(mount.rollDeg ? { rollDeg: mount.rollDeg } : {}) };
+      }
+      say(near ? `${near.fit.why}.` : `${item.name}: drag it to a green connector and let go.`);
+    }
+    this.drawConnector(item);
+    this.follow();
+  }
   private pointerUp(event: PointerEvent): void {
     const press = this.press;
     this.press = null;
     if (!this.gizmo.dragging) this.orbit.enabled = true;
     if (!press || event.button !== 0) return;
+    this.showMarks(null);
+    if (press.folding && press.what?.kind === 'connector' && press.ready) { this.push(press.what.id, press.ready); return; }
     if (press.folding) { this.selected = press.what; this.paintSelection(); this.commit(press.what?.kind === 'connector' ? 'move a connector on the 3D bench' : 'fold a cable on the 3D bench'); return; }
     if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 4) return;
     if (this.placing) { this.putConnector(this.placing, event); return; }
@@ -564,6 +711,8 @@ export class WorkbenchView {
   /** An axis that is square to the body but for a rounding error is made exactly so. */
   private square(axis: Vec): Vec { const a = unit(axis), hit = AXES.find(([, way]) => way.x * a.x + way.y * a.y + way.z * a.z > 0.9999); return hit ? { ...hit[1] } : a; }
   private putConnector(id: string, event: PointerEvent): void {
+    const near = this.isPlug(id) ? this.socketAt(id, event) : null;
+    if (near) { if (near.fit.ok) this.placing = null; else this.showMarks(id); this.push(id, near.place); return; }
     const on = this.surface(event);
     if (!on) { this.on.status('Click on a panel or a model.', true); return; }
     const pose = poseOf(on.body);
@@ -584,7 +733,7 @@ export class WorkbenchView {
     const what = this.selected;
     this.gizmo.detach();
     this.pivot.rotation.set(0, 0, 0);
-    if (!what || !this.exists(what) || what.kind === 'cable') { this.draw(); return; }
+    if (!what || !this.exists(what) || what.kind === 'cable' || (what.kind === 'connector' && (this.bench.mounts[what.id]!.socket || (this.isPlug(what.id) && !this.arrows)))) { this.draw(); return; }
     if (what.kind === 'body') { const body = this.body(what.id)!; this.pivot.position.copy(v3(body.position)); this.pivot.rotation.set(...([body.rotationDeg.x, body.rotationDeg.y, body.rotationDeg.z].map((deg) => (deg * Math.PI) / 180) as [number, number, number])); }
     else if (what.kind === 'connector') { const mount = this.bench.mounts[what.id]!; this.pivot.position.copy(v3(poseOf(this.body(mount.bodyId)).toRoom(mount.position))); }
     else { const clip = this.bench.cables[what.cable]!.clips.find((item) => item.id === what.id)!; this.pivot.position.copy(v3(poseOf(this.body(clip.bodyId)).toRoom(clip.position))); this.gizmo.setMode('translate'); }
@@ -616,18 +765,21 @@ export class WorkbenchView {
   }
 
   public select(what: BenchSelection): void {
+    if (what?.kind !== 'connector' || this.selected?.kind !== 'connector' || what.id !== this.selected.id) this.arrows = false;
     this.selected = what;
     if (this.placing && what?.kind !== 'connector') this.placing = null;
+    this.showMarks(this.placing);
     this.attach();
     this.paintSelection();
     this.showPanel();
   }
   /** Ends what is being done; true when there was something. */
   public cancel(): boolean {
-    if (this.placing) { this.placing = null; this.on.status('Placing cancelled.'); this.showPanel(); return true; }
+    if (this.placing) { this.placing = null; this.showMarks(null); this.on.status('Placing cancelled.'); this.showPanel(); return true; }
     const before = this.press?.folding ? this.press.before : this.gizmoStart?.before;
     if (!before) return false;
     this.press = null;
+    this.showMarks(null);
     this.gizmoStart = null;
     this.gizmo.reset();
     this.gizmo.detach();
@@ -641,7 +793,7 @@ export class WorkbenchView {
   }
   public key(event: KeyboardEvent): boolean {
     if (event.ctrlKey || event.metaKey || event.altKey) return false;
-    const name = ({ g: 'move', r: 'turn', p: 'place', f: 'fit', delete: 'remove', backspace: 'remove' } as Record<string, string>)[event.key.toLowerCase()];
+    const name = ({ g: 'move', r: 'turn', p: 'place', i: 'plug', u: 'unplug', f: 'fit', delete: 'remove', backspace: 'remove' } as Record<string, string>)[event.key.toLowerCase()];
     if (event.key === 'Escape') { if (!this.cancel()) this.select(null); return true; }
     if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) { const box = this.host.getBoundingClientRect(); this.on.menu(box.left + box.width / 2, box.top + box.height / 2, this.menuFor()); return true; }
     if (!name) return false;
@@ -658,7 +810,8 @@ export class WorkbenchView {
       const body = this.body(what.id)!;
       return [go('Move', 'move', 'G'), go('Turn', 'turn', 'R'), go('Lay flat', 'flat'), go('Stand it up', 'stand'), line, ...(body.panel ? [{ label: 'Cut-out here', disabled: !at, action: () => this.cutAt(body, at!) }, go('Save as DXF', 'dxf')] : []), go(body.hinge ? 'Remove the hinge' : 'Make it a door (hinge)', 'hinge'), line, go('Duplicate', 'copy'), go('Hide', 'hide'), go('Delete', 'remove', 'Del')];
     }
-    if (what.kind === 'connector') return [go('Move', 'move', 'G'), go('Turn its direction', 'turn', 'R'), go('Place by a click', 'place', 'P'), go(this.bench.mounts[what.id] && liesFlat(this.bench.mounts[what.id]!) ? 'Stand it up' : 'Lay it flat on the surface', 'lie'), go('Turn it around', 'around'), go('Quarter turn about its axis', 'quarter'), go('Cut-out in the panel for it', 'cutout', '', !this.body(this.bench.mounts[what.id]?.bodyId)?.panel), line, go('Show it in the drawing', 'drawing'), go('Take it off the bench', 'remove', 'Del')];
+    if (what.kind === 'connector' && this.bench.mounts[what.id]?.socket) return [go('Unplug', 'unplug', 'U'), line, go('Show it in the drawing', 'drawing'), go('Take it off the bench', 'remove', 'Del')];
+    if (what.kind === 'connector') return [...this.fits(what.id).filter(({ fit }) => fit.ok).sort((a, b) => Number(b.fit.home) - Number(a.fit.home)).slice(0, 8).map(({ place, fit }): BenchMenuEntry => ({ label: `Plug into ${place.socket.name} on ${place.body.name}${fit.why ? ' (wired to another)' : ''}`, shortcut: fit.home ? 'I' : '', action: () => this.push(what.id, place) })), ...(this.isPlug(what.id) ? [line] : []), go('Move', 'move', 'G'), go('Turn its direction', 'turn', 'R'), go('Place by a click', 'place', 'P'), go(this.bench.mounts[what.id] && liesFlat(this.bench.mounts[what.id]!) ? 'Stand it up' : 'Lay it flat on the surface', 'lie'), go('Turn it around', 'around'), go('Quarter turn about its axis', 'quarter'), go('Cut-out in the panel for it', 'cutout', '', !this.body(this.bench.mounts[what.id]?.bodyId)?.panel), line, go('Show it in the drawing', 'drawing'), go('Take it off the bench', 'remove', 'Del')];
     if (what.kind === 'cable') return [{ label: 'Hold it here', disabled: !at, action: () => this.hold(what.id, at!) }, go('Let it loose (remove all clips)', 'loose', '', !this.bench.cables[what.id]?.clips.length), line, go('Set the needed length in the drawing', 'take', '', !this.reports.has(what.id)), go('Show it in the drawing', 'drawing')];
     return [go('Move', 'move', 'G'), go('Let go here (remove the clip)', 'remove', 'Del'), { label: 'Select its cable', action: () => this.select({ kind: 'cable', id: what.cable }) }];
   }
@@ -687,9 +840,26 @@ export class WorkbenchView {
     else if (name === 'fit-part') { const what = this.selected; if (what?.kind === 'connector') this.change('take the size of the part', () => this.fitToPart(what.id)); }
     else if (name === 'lab-board') await this.addLabBoard(value);
     else if (name === 'auto') this.change('put connectors on a panel', () => { placeConnectors(this.bench, this.connectors, this.cables); });
-    else if (name === 'move' || name === 'turn') { if (!what || what.kind === 'cable') this.on.status('Select a panel, model or connector first.', true); else { this.gizmo.setMode(name === 'move' || what.kind === 'clip' ? 'translate' : 'rotate'); this.draw(); } this.markBar(); }
-    else if (name === 'place') { if (what?.kind !== 'connector') this.on.status('Select a connector first: in the list at the right or on the bench.', true); else if (!this.bench.bodies.length) this.on.status('Add a panel or a model first.', true); else { this.placing = what.id; this.on.status(`Click where ${this.nameOf(what.id)} shall sit. Esc: cancel.`); this.showPanel(); } }
-    else if (name === 'put') { this.placing = value; this.selected = { kind: 'connector', id: value }; if (!this.bench.bodies.length) { this.placing = null; this.on.status('Add a panel or a model first.', true); } else this.on.status(`Click where ${this.nameOf(value)} shall sit. Esc: cancel.`); this.showPanel(); }
+    else if (name === 'plug') {
+      if (what?.kind !== 'connector') {
+        const done = plugAll(this.bench, this.connectors, (mpn) => this.halfOf(mpn));
+        if (done) { this.rebuild(); this.commit('plug everything in'); }
+        this.on.status(done ? `${done} plug${done === 1 ? '' : 's'} went into ${done === 1 ? 'its connector' : 'their connectors'}.` : 'No plug waits for a free connector.', !done);
+      } else if (mount?.socket) this.on.status(`${this.nameOf(what.id)} is plugged in already.`);
+      else {
+        const ways = this.fits(what.id).filter(({ fit }) => fit.ok), way = ways.find(({ fit }) => fit.home) || (ways.length === 1 ? ways[0] : undefined);
+        if (way) this.push(what.id, way.place);
+        else if (ways.length) await this.act('put', what.id);
+        else this.on.status(this.fits(what.id)[0]?.fit.why || 'No board on the bench has a connector for it.', true);
+      }
+    }
+    else if (name === 'plug-all') { this.selected = null; await this.act('plug', ''); }
+    else if (name === 'plug-into') { const place = what?.kind === 'connector' ? this.fits(what.id)[Number(value)]?.place : undefined; if (place && what) this.push(what.id, place); }
+    else if (name === 'unplug') { if (what?.kind === 'connector' && mount?.socket) this.pull(what.id); else this.on.status('Select a plug that is in a connector first.', true); }
+    else if (mount?.socket && ['move', 'turn', 'around', 'lie', 'quarter', 'axis'].includes(name)) this.on.status('It is plugged in. Pull it out first: drag it away, or press U.', true);
+    else if (name === 'move' || name === 'turn') { if (what?.kind === 'connector' && !this.arrows) { this.arrows = true; this.attach(); } if (!what || what.kind === 'cable') this.on.status('Select a panel, model or connector first.', true); else { this.gizmo.setMode(name === 'move' || what.kind === 'clip' ? 'translate' : 'rotate'); this.draw(); } this.markBar(); }
+    else if (name === 'place') { if (what?.kind !== 'connector') this.on.status('Select a connector first: in the list at the right or on the bench.', true); else if (!this.bench.bodies.length) this.on.status('Add a panel or a model first.', true); else { this.placing = what.id; this.showMarks(this.isPlug(what.id) ? what.id : null); this.on.status(this.isPlug(what.id) ? `Click the green connector for ${this.nameOf(what.id)}, or a surface to lay it on. Esc: cancel.` : `Click where ${this.nameOf(what.id)} shall sit. Esc: cancel.`); this.showPanel(); } }
+    else if (name === 'put') { this.placing = value; this.selected = { kind: 'connector', id: value }; if (!this.bench.bodies.length) { this.placing = null; this.on.status('Add a panel or a model first.', true); } else { this.showMarks(this.isPlug(value) ? value : null); this.on.status(this.isPlug(value) ? `Click the green connector for ${this.nameOf(value)}, or a surface to lay it on. Esc: cancel.` : `Click where ${this.nameOf(value)} shall sit. Esc: cancel.`); } this.showPanel(); }
     else if (name === 'pick-connector') this.select({ kind: 'connector', id: value });
     else if (name === 'pick-body') this.select({ kind: 'body', id: value });
     else if (name === 'pick-cable') this.select({ kind: 'cable', id: value });
@@ -706,7 +876,7 @@ export class WorkbenchView {
       else if (what.kind === 'clip') this.own(what.cable).clips = this.own(what.cable).clips.filter((clip) => clip.id !== what.id);
       else if (body) {                                              // what sat on it stays where it is, free in the room
         const pose = poseOf(body);
-        for (const item of Object.values(this.bench.mounts)) if (item.bodyId === body.id) Object.assign(item, { bodyId: null, position: pose.toRoom(item.position), axis: pose.turn(item.axis) });
+        for (const item of Object.values(this.bench.mounts)) if (item.bodyId === body.id) { Object.assign(item, { bodyId: null, position: pose.toRoom(item.position), axis: pose.turn(item.axis) }); delete item.socket; if (item.up) item.up = pose.turn(item.up); }
         for (const item of Object.values(this.bench.cables)) for (const clip of item.clips) if (clip.bodyId === body.id) Object.assign(clip, { bodyId: null, position: pose.toRoom(clip.position) });
         this.bench.bodies = this.bench.bodies.filter((item) => item !== body);
       }
@@ -724,7 +894,7 @@ export class WorkbenchView {
     else if (body && name === 'stand') this.change('stand a body up', () => { body.rotationDeg = { x: 90, y: 0, z: 0 }; if (body.panel) body.position.y = body.panel.height / 2; });
     else if (body && name === 'hide') this.change(body.hidden ? 'show a body' : 'hide a body', () => { body.hidden = !body.hidden; });
     else if (body && name === 'hinge') this.change(body.hinge ? 'remove a hinge' : 'add a hinge', () => { if (body.hinge) delete body.hinge; else body.hinge = { at: { x: -(body.panel?.width ?? 0) / 2, y: 0, z: 0 }, axis: 'z', fromDeg: 0, toDeg: 100, angleDeg: 0 }; });
-    else if (body && name === 'copy') this.change('duplicate a body', () => { const id = newId(this.bench, body.panel ? 'panel' : 'model'); this.bench.bodies.push({ ...structuredClone(body), id, name: `${body.name} copy`, position: add(body.position, { x: 0, y: 40, z: 0 }) }); this.selected = { kind: 'body', id }; });
+    else if (body && name === 'copy') this.change('duplicate a body', () => { const id = newId(this.bench, body.panel ? 'panel' : 'model'); this.bench.bodies.push({ ...structuredClone(body), ...(body.sockets ? { sockets: body.sockets.map(({ plug: _plug, ...socket }) => structuredClone(socket)) } : {}), id, name: `${body.name} copy`, position: add(body.position, { x: 0, y: 40, z: 0 }) }); this.selected = { kind: 'body', id }; });
     else if (body?.panel && name === 'cut') this.change('cut-out in a panel', () => { body.panel!.cutouts.push({ x: 0, z: 0, width: 20, height: 12 }); });
     else if (body?.panel && name === 'uncut') this.change('remove a cut-out', () => { body.panel!.cutouts.splice(Number(value), 1); });
     else if (body?.panel && name === 'dxf') this.save(`${body.name.replace(/[^\w.-]+/g, '-')}.dxf`, new Blob([panelDxf(body.panel)], { type: 'application/dxf' }));
@@ -775,22 +945,28 @@ export class WorkbenchView {
     this.markBar();
     const focus = (document.activeElement as HTMLElement | null)?.dataset?.set, scroll = root.scrollTop;
     const section = (title: string, inner: string, count = ''): string => `<section class="panel-section"><div class="panel-section-header">${title}${count ? ` <span class="count">${count}</span>` : ''}</div><div class="panel-section-body form-grid">${inner}</div></section>`;
-    const missing = this.connectors.filter((item) => !this.bench.mounts[item.id]);
+    const missing = this.connectors.filter((item) => !this.bench.mounts[item.id]), loose = this.connectors.filter((item) => !this.bench.mounts[item.id]?.socket && homeOf(this.bench, item.id) && !homeOf(this.bench, item.id)!.taken);
     root.innerHTML = this.details(section)
       + section('Cables', '<div id="bench-results"></div>', String(this.cables.length))
-      + section('Connectors', `${missing.length ? `<div class="button-row start"><button class="primary-button" data-bench="auto">Put ${missing.length === 1 ? 'it' : `all ${missing.length}`} on a panel</button></div>` : ''}<div class="bench-list">${this.connectors.map((item) => { const at = this.bench.mounts[item.id]; return `<button data-bench="${at ? 'pick-connector' : 'put'}" data-value="${escapeAttribute(item.id)}"${this.selected?.kind === 'connector' && this.selected.id === item.id ? ' class="active"' : ''}><b>${escapeHtml(item.name)}</b><span>${at ? escapeHtml(this.body(at.bodyId)?.name || 'free in the room') : 'not placed: click, then click a surface'}</span></button>`; }).join('') || '<div class="panel-empty">The drawing has no wired connectors.</div>'}</div>`, String(this.connectors.length))
+      + section('Connectors', `${loose.length ? `<div class="button-row start"><button class="primary-button" data-bench="plug-all">Plug in ${loose.length === 1 ? 'the loose plug' : `all ${loose.length} loose plugs`}</button></div>` : ''}${missing.length ? `<div class="button-row start"><button class="${loose.length ? 'secondary' : 'primary'}-button" data-bench="auto">Put ${missing.length === 1 ? 'it' : `all ${missing.length}`} on a panel</button></div>` : ''}<div class="bench-list">${this.connectors.map((item) => { const at = this.bench.mounts[item.id]; return `<button data-bench="${at ? 'pick-connector' : 'put'}" data-value="${escapeAttribute(item.id)}"${this.selected?.kind === 'connector' && this.selected.id === item.id ? ' class="active"' : ''}><b>${escapeHtml(item.name)}</b><span>${escapeHtml(this.whereIs(item.id))}</span></button>`; }).join('') || '<div class="panel-empty">The drawing has no wired connectors.</div>'}</div>`, String(this.connectors.length))
       + section('Panels, boards and models', `<div class="bench-list">${this.bench.bodies.map((body) => `<button data-bench="pick-body" data-value="${escapeAttribute(body.id)}"${this.selected?.kind === 'body' && this.selected.id === body.id ? ' class="active"' : ''}><b>${escapeHtml(body.name)}</b><span>${body.hidden ? 'hidden' : body.panel ? `${body.panel.width} × ${body.panel.height} × ${body.panel.thickness} mm` : 'model'}${body.hinge ? ` · door at ${body.hinge.angleDeg}°` : ''}</span></button>`).join('') || '<div class="panel-empty">Add a panel, a model or a Lab board above the bench.</div>'}</div>`, String(this.bench.bodies.length))
       + section('Test settings', `${this.field('Wanted spare %', 'sparePercent', this.bench.settings.sparePercent)}${this.field('Straight at a connector mm', 'straightMm', this.bench.settings.straightMm)}<div class="button-row start"><button class="secondary-button" data-bench="picture">Picture as PNG</button></div>`);
     this.showResults();
     root.scrollTop = scroll;
     if (focus) root.querySelector<HTMLElement>(`[data-set="${focus}"]`)?.focus();
   }
+  private whereIs(id: string): string {
+    const mount = this.bench.mounts[id], place = socketOf(this.bench, id), home = homeOf(this.bench, id);
+    if (place) return `in ${place.socket.name} on ${place.body.name}${home && home.socket !== place.socket ? ` · the drawing wires it to ${home.socket.name}` : ''}`;
+    if (home) return `not plugged in: belongs in ${home.socket.name} on ${home.body.name}`;
+    return mount ? this.body(mount.bodyId)?.name || 'free in the room' : 'not placed: click, then click a surface';
+  }
   private field(label: string, name: string, value: string | number | undefined, type = 'number', hint = ''): string { return `<label class="form-row"><span class="form-label">${escapeHtml(label)}</span><input class="form-control" type="${type}" step="any" data-set="${name}" value="${escapeAttribute(String(typeof value === 'number' ? Math.round(value * 100) / 100 : value ?? ''))}" placeholder="${escapeAttribute(hint)}"></label>`; }
   private three(label: string, name: string, value: Vec): string { return `<div class="form-row"><span class="form-label">${label}</span><div class="bench-three">${(['x', 'y', 'z'] as const).map((a) => `<input class="form-control" type="number" step="any" title="${a.toUpperCase()}" aria-label="${label} ${a.toUpperCase()}" data-set="${name}.${a}" value="${Math.round(value[a] * 100) / 100}">`).join('')}</div></div>`; }
   private details(section: (title: string, inner: string) => string): string {
     const what = this.selected, buttons = (...list: Array<[string, string, string?]>): string => `<div class="button-row start">${list.map(([name, label, value]) => `<button class="secondary-button" data-bench="${name}" data-value="${value ?? ''}">${label}</button>`).join('')}</div>`;
     if (this.placing) return section('Place a connector', `<div class="callout">Click where <b>${escapeHtml(this.nameOf(this.placing))}</b> shall sit. It will look out of that surface. Esc cancels.</div>`);
-    if (!what) return section('3D bench', `<div class="callout">${this.connectors.length && Object.keys(this.bench.mounts).length ? 'Drag a cable to fold it: it is held where you let go, on a panel or in the room. Drag a connector over a surface to move it. Right-click anything for more.' : 'Add the real parts (panels, models, Lab boards), then put the connectors on them. The cables are laid at their length of the drawing.'}</div>`);
+    if (!what) return section('3D bench', `<div class="callout">${this.connectors.length && Object.keys(this.bench.mounts).length ? 'Drag a cable to fold it: it is held where you let go, on a panel or in the room. Drag a connector over a surface to move it, and a plug to a green connector to plug it in. Right-click anything for more.' : 'Add the real parts (panels, models, Lab boards), then put the connectors on them. The cables are laid at their length of the drawing.'}</div>`);
     if (what.kind === 'body') {
       const body = this.body(what.id);
       if (!body) return '';
@@ -807,7 +983,11 @@ export class WorkbenchView {
     if (what.kind === 'connector') {
       const mount = this.bench.mounts[what.id];
       if (!mount) return '';
-      return section(`Connector ${escapeHtml(this.nameOf(what.id))}`, `<div class="readout">on ${escapeHtml(this.body(mount.bodyId)?.name || 'nothing: free in the room')}</div>${this.three('Position mm', 'mount', mount.position)}
+      const place = socketOf(this.bench, what.id), ways = this.fits(what.id), taken = place && plugFits(this.connectors.find((item) => item.id === what.id)!, place, (id) => this.nameOf(id), homeOf(this.bench, what.id));
+      if (place) return section(`Plug ${escapeHtml(this.nameOf(what.id))}`, `<div class="callout ${taken?.why ? 'warning' : 'success'}">Plugged into <b>${escapeHtml(place.socket.name)}</b> on ${escapeHtml(place.body.name)}.${taken?.why ? ` ${escapeHtml(taken.why)}.` : ''}${place.socket.assumed ? ' Where this connector is on the board is assumed.' : ''}</div>${this.partRow(what.id, mount)}
+        ${buttons(['unplug', 'Unplug'], ['drawing', 'In the drawing'], ['remove', 'Take off'])}`);
+      const into = ways.some(({ fit }) => fit.ok) ? section(`Plug ${escapeHtml(this.nameOf(what.id))} in`, `<div class="callout">Drag it to a green connector and let go, or choose one here.</div><div class="bench-list">${ways.map(({ place: way, fit }, k) => ({ way, fit, k })).filter(({ fit }) => fit.ok).sort((a, b) => Number(b.fit.home) - Number(a.fit.home)).map(({ way, fit, k }) => `<button data-bench="plug-into" data-value="${k}" data-level="${fit.why ? 'warning' : 'ok'}"><b>${escapeHtml(way.socket.name)}</b><span>on ${escapeHtml(way.body.name)}${fit.home ? ' · as in the drawing' : fit.why ? ' · the drawing wires it to another' : ''}</span></button>`).join('')}</div>`) : '';
+      return into + section(`Connector ${escapeHtml(this.nameOf(what.id))}`, `<div class="readout">on ${escapeHtml(this.body(mount.bodyId)?.name || 'nothing: free in the room')}</div>${this.three('Position mm', 'mount', mount.position)}
         <div class="form-row"><span class="form-label">Its cable leaves to</span><div class="bench-axes">${AXES.map(([label, way], k) => `<button class="secondary-button${size(sub(way, mount.axis)) < 0.01 ? ' active' : ''}" data-bench="axis" data-value="${k}">${label}</button>`).join('')}</div></div>${this.field('Turned about its axis °', 'rollDeg', mount.rollDeg || 0)}${this.field('Mated plug length mm', 'plugMm', mount.plugMm)}${this.partRow(what.id, mount)}
         ${buttons(['place', 'Place by a click'], ['lie', liesFlat(mount) ? 'Stand it up' : 'Lay it flat'], ['around', 'Turn around'], ['quarter', 'Quarter turn'])}${buttons(['cutout', 'Cut-out for it'], ['drawing', 'In the drawing'], ['remove', 'Take off'])}`);
     }
@@ -821,9 +1001,9 @@ export class WorkbenchView {
   }
   private showResults(): void {
     const root = this.on.panel(), list = root.querySelector('#bench-results'), one = root.querySelector('#bench-cable');
-    const bad = this.cables.filter((cable) => this.level(cable.key) === 'error').length, unsure = this.cables.filter((cable) => this.level(cable.key) === 'warning').length, open = this.cables.filter((cable) => !this.bench.mounts[cable.a] || !this.bench.mounts[cable.b]).length;
-    this.badge.textContent = this.busy ? `Testing ${this.busy} cable${this.busy === 1 ? '' : 's'}…` : `${this.cables.length} cable${this.cables.length === 1 ? '' : 's'}: ${bad} with errors, ${unsure} with warnings${open ? `, ${open} without both connectors` : ''}`;
-    this.badge.dataset.level = bad ? 'error' : unsure || open ? 'warning' : 'ok';
+    const bad = this.cables.filter((cable) => this.level(cable.key) === 'error').length, unsure = this.cables.filter((cable) => this.level(cable.key) === 'warning').length, open = this.cables.filter((cable) => !this.bench.mounts[cable.a] || !this.bench.mounts[cable.b]).length, loose = this.connectors.filter((item) => homeOf(this.bench, item.id) && this.bench.mounts[item.id] && !this.bench.mounts[item.id]!.socket).length;
+    this.badge.textContent = this.busy ? `Testing ${this.busy} cable${this.busy === 1 ? '' : 's'}…` : `${this.cables.length} cable${this.cables.length === 1 ? '' : 's'}: ${bad} with errors, ${unsure} with warnings${open ? `, ${open} without both connectors` : ''}${loose ? `, ${loose} plug${loose === 1 ? '' : 's'} not plugged in` : ''}`;
+    this.badge.dataset.level = bad ? 'error' : unsure || open || loose ? 'warning' : 'ok';
     if (list) list.innerHTML = `<div class="bench-list">${this.cables.map((cable) => { const report = this.reports.get(cable.key), level = this.level(cable.key); return `<button data-bench="pick-cable" data-value="${escapeAttribute(cable.key)}" data-level="${level}"${this.selected?.kind === 'cable' && this.selected.id === cable.key ? ' class="active"' : ''}><b>${escapeHtml(cable.name)}</b><span>${report ? `${mm(report.lengthMm)} given · ${mm(report.neededMm)} needed${report.worst && report.worst.neededMm > report.neededMm + 1 ? ` · ${mm(report.worst.neededMm)} with the door at ${Math.round(report.worst.angleDeg)}°` : ''}` : this.waiting.has(cable.key) || this.testing?.key === cable.key ? 'testing…' : 'put both connectors on the bench'}</span></button>`; }).join('') || '<div class="panel-empty">Wire two connectors in the drawing first.</div>'}</div>${this.reports.size ? '<div class="button-row start"><button class="secondary-button" data-bench="take-all">Set all needed lengths in the drawing</button></div>' : ''}`;
     const key = this.selected?.kind === 'cable' ? this.selected.id : this.selected?.kind === 'clip' ? this.selected.cable : '', report = this.reports.get(key);
     if (one) one.innerHTML = report ? `<div class="spatial-metrics"><div><strong>${mm(report.lengthMm)}</strong><span>given</span></div><div><strong>${mm(report.neededMm)}</strong><span>needed as it lies</span></div><div class="${report.spareMm === null || report.spareMm < 0 ? 'invalid' : 'valid'}"><strong>${mm(report.spareMm)}</strong><span>spare</span></div><div class="${report.bendMm < report.bendRadiusMm * 0.85 ? 'invalid' : 'valid'}"><strong>${report.bendMm > 9999 ? 'straight' : `${report.bendMm.toFixed(1)} mm`}</strong><span>tightest bend</span></div></div>${report.findings.map((item) => `<div class="callout ${item.level === 'error' ? 'danger' : 'warning'}">${escapeHtml(item.text)}</div>`).join('') || '<div class="callout success">It fits: long enough, no bend too tight, both plugs can be reached.</div>'}<div class="readout">To cut: ${mm(this.toCut(report))} (with ${this.bench.settings.sparePercent} % spare, next 10 mm)</div>${report.contacts ? `<div class="readout">FFC to buy: contacts on ${report.contacts === 'same' ? 'the same side' : 'opposite sides'} at its ends (when both connectors touch it from below)</div>` : ''}` : '<div class="panel-empty">Put both of its connectors on the bench.</div>';

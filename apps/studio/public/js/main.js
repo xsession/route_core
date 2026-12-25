@@ -6,7 +6,7 @@ import { buildCustomLibraryComponent, createFreeLabel, duplicateComponent, insta
 import { byId, checked, clamp, createId, debounce, escapeAttribute, escapeHtml, fieldRow, formatDate, formatNumber, isTextEntryTarget, query, queryOptional, selectControl, selected, textControl, } from './dom.js';
 import { ModalManager, toast } from './modal.js';
 import { emptyProposal, importDialog } from './part-import.js';
-import { ConnectorHalves, modelUrl, partDialog, partPicture, partTable, watchPictures, wireDialog } from './part-library.js';
+import { ConnectorHalves, halfOf, modelUrl, partDialog, partPicture, partTable, watchPictures, wireDialog } from './part-library.js';
 import { attachPathBrowser } from './path-browser.js';
 import { isPlantSheet } from './plant.js';
 import { PlantView } from './plant-view.js';
@@ -2204,8 +2204,9 @@ class StudioApplication {
             const component = document.components[id], box = geometries[id]?.worldBody, parts = this.halves.of(component.labels.partNumber);
             return { ...(parts ? { parts } : {}), id, name: component.designator || id, ports: component.ports.length, x: box ? box.x + box.width / 2 : component.position.x, y: box ? box.y + box.height / 2 : component.position.y };
         }).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
-        this.benchView.open(document.metadata?.workbench, cables, connectors, fit);
-        void this.halves.load([...used].map((id) => document.components[id]?.labels.partNumber || '')).then((more) => { if (more)
+        const bench = document.metadata?.workbench, onBoards = (bench?.bodies || []).flatMap((body) => (body.sockets || []).map((socket) => socket.mpn || ''));
+        this.benchView.open(bench, cables, connectors, fit, new Map(onBoards.flatMap((mpn) => { const half = halfOf(this.halves.of(mpn), mpn); return half ? [[mpn, half]] : []; })));
+        void this.halves.load([...onBoards, ...[...used].map((id) => document.components[id]?.labels.partNumber || '')]).then((more) => { if (more)
             this.feedBench(); }); // the connectors get their real shape
     }
     /** Asks the embeddyn Lab that frames the studio; its answer comes back as a message with the same number. */
